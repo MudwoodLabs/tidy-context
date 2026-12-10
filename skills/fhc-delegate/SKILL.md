@@ -38,9 +38,13 @@ Modes: `random`, `fhc` (always delegate), `stock` (never delegate). Anything els
 End the reply for every task that went through "Choose the arm" with one marker line, as plain text on its own line, so it shows in the desktop app, the terminal and the VS Code panel alike:
 
 - Delegated: `Ran on: fhc (mode random) · sonnet-5-5 · $0.30 · 54 s` (model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price).
-- Done in the thread: `Ran on: stock (mode random) · <thread model> · thread did the work` (thread model = what `get_session` reports as `session_context.model`; write `model unknown` if you did not read it; add the cost only if you measured it).
-- Mode says never delegate: `Ran on: stock (mode stock; delegation off) · <thread model>`.
-- Skipped because the task failed a check above: `Ran on: stock (not delegable: needs <skill/MCP/high-risk path/a decision from the user>) · <thread model>`.
+- Done in the thread: `Ran on: stock (mode random) · <thread model> · why: coin flip` (thread model = what `get_session` reports as `session_context.model`; write `model unknown` if you did not read it; add the cost only if you measured it).
+- Mode says never delegate: `Ran on: stock (mode stock) · <thread model> · why: delegation off`.
+- Skipped because the task failed a check above: `Ran on: stock (not delegable) · <thread model> · why: <short reason>`, a few words naming the check it failed, in the project's own terms where it has them: `high-risk path (Tier 2)`, `needs MCP`, `needs a skill`, `needs the browser`, `needs a decision from the user`, `not checkable by running something`.
+
+- The user named stock for this task: `Ran on: stock (mode user) · <thread model> · why: user chose`.
+
+Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell a coin flip from a task that could not be delegated.
 
 Use the mode exactly as `arm.sh` printed it, or `user` when the user named the arm. Never write a cost you did not read from a result. The marker is separate from the log line; write both.
 
