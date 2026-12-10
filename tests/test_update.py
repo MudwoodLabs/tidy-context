@@ -30,6 +30,9 @@ class UpdateLinksTest(unittest.TestCase):
         self.assertEqual(os.path.realpath(s), os.path.join(REPO, "skills", "fhc-delegate"))
         self.assertTrue(os.path.isfile(os.path.join(s, "SKILL.md")))
         self.assertEqual(self.run_update("--links").returncode, 0)     # idempotent
+        hooks = subprocess.run(["git", "-C", REPO, "config", "core.hooksPath"], capture_output=True, text=True)
+        self.assertEqual(hooks.stdout.strip(), "githooks")
+        self.assertIn("no private list", r.stderr)                     # this HOME has none
 
     def test_old_hand_copy_is_moved_not_deleted(self):
         s = os.path.join(self.home, ".claude", "skills", "fhc-delegate")

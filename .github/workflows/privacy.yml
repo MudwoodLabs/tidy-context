@@ -1,0 +1,58 @@
+# Keeps private details out of this public repo: names, machine and project names (the PRIVATE_PATTERNS secret),
+# real home paths, private IPs, email addresses and credentials. "scan" is a required check on main.
+# The log names where a hit is and its kind, never the matched text; PR text is read from the event file, not env,
+# because the log prints every step's env.
+name: privacy
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Private details in the change, its commit messages, the PR title and description, and the tree
+        env:
+          PRIVATE_PATTERNS: ${{ secrets.PRIVATE_PATTERNS }}
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          status=0
+          python3 tools/check-private.py --diff "$BASE" "$HEAD" || status=1
+          if [ "$EVENT" = pull_request ]; then
+            # Read from the event file, never through env: the log prints a step's env, and would repeat the text.
+            python3 -c 'import json,os,sys; pr=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["pull_request"]; sys.stdout.write((pr.get("title") or "") + "\n" + (pr.get("body") or "") + "\n")' > "$RUNNER_TEMP/pr.txt"
+            python3 tools/check-private.py --file "$RUNNER_TEMP/pr.txt" "PR title and description" || status=1
+          fi
+          python3 tools/check-private.py --tree || status=1
+          exit $status
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Credentials (gitleaks, over the commits in this change)
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          go install github.com/zricethezav/gitleaks/v8@v8.21.2
+          "$(go env GOPATH)/bin/gitleaks" git --redact --no-banner --log-opts="$BASE..$HEAD" .
+
+  # A description edited to take something out still shows the old text in GitHub's "edited" history.
+  old-description:
+    if: github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.body
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Old description (delete that revision from the "edited" menu if this fails)
+        env:
+          PRIVATE_PATTERNS: ${{ secrets.PRIVATE_PATTERNS }}
+        run: |
+          python3 -c 'import json,os,sys; e=json.load(open(os.environ["GITHUB_EVENT_PATH"])); sys.stdout.write(e["changes"]["body"]["from"] + "\n")' > "$RUNNER_TEMP/old.txt"
+          python3 tools/check-private.py --file "$RUNNER_TEMP/old.txt" "previous PR description"

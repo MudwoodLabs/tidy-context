@@ -7,7 +7,8 @@
 # Links made, each pointing into this clone, so there is one copy per machine and nothing to edit by hand:
 #   ~/.local/bin/{fhc,fhc-undo,fhc-history,fhc-update}  and  ~/.claude/skills/fhc-delegate
 # A real folder already at ~/.claude/skills/fhc-delegate (an old hand copy) is moved to ~/.cache/fhc/old-skill-TIME,
-# not deleted. Refuses to pull over local changes or a branch other than main.
+# not deleted. Refuses to pull over local changes or a branch other than main. Also sets core.hooksPath to githooks/
+# so tools/check-private.py runs before every commit in this clone.
 set -euo pipefail
 repo="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")"
 bin="${FHC_BIN_DIR:-$HOME/.local/bin}"
@@ -38,4 +39,9 @@ if [ -d "$dest" ] && [ ! -L "$dest" ]; then
   echo "fhc-update: moved the old hand copy of the skill to $keep"
 fi
 ln -sfn "$repo/skills/fhc-delegate" "$dest"
+git -C "$repo" config core.hooksPath githooks     # check-private before every commit and on every commit message
+if [ ! -s "$HOME/.config/tidy-context/private-patterns" ]; then
+  echo "fhc-update: no private list at ~/.config/tidy-context/private-patterns; commits in $repo will be refused" \
+       "until it exists (names, machine and project names to keep out of the repo, one per line)" >&2
+fi
 echo "fhc-update: links point at $repo (fhc, fhc-undo, fhc-history, fhc-update, skill fhc-delegate)"
