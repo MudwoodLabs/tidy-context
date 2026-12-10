@@ -1,0 +1,74 @@
+---
+name: fhc-delegate
+description: Hand a well-specified, Bash-only coding or review task from a thread to fhc (headless, on a machine where fhc is installed) and keep planning, reporting and memory in the thread. Use when the work can be written as one prompt and needs only a shell.
+---
+
+# fhc-delegate
+
+Status: written from three trials on 2026-12-10; not a tested policy, the evidence is listed at the end.
+
+## Delegate when ALL of these hold
+
+- The task is specified well enough to be one prompt with a stated finish line (a fix plus a test, a review verdict, a measurement).
+- Bash is enough. fhc has no skills, no MCP, no web search, no subagents, and no Read/Edit tools.
+- The task does not touch paths the project marks as high-risk (files its instructions say need extra review). Prompt: "Do NOT edit any file listed as high-risk." In one trial, stock edited such a file despite that line and fhc did not (one sample).
+- The result can be checked afterwards by running something (tests, a probe, a diff), not only by reading the report.
+
+Do not gate on task length. Short tasks lose little, long ones gain more (reasoned, not yet measured; see "Measure it").
+
+## Keep in the thread
+
+- Anything needing a decision from the user, a skill, MCP, the browser, web lookups, or a cross-project read.
+- High-risk-path work and dedicated security-review runs.
+- Merging, deploys, PRs, memory writes and the final report.
+
+## Choose the arm (the user sets the mode)
+
+For a task that passes the checks above, run `~/.claude/skills/fhc-delegate/arm.sh` and follow its answer. It prints `fhc` or `stock` and the mode it used. If the arm is `stock`, do the task in the thread as usual; it is still logged.
+
+The user sets the mode, in this order of precedence:
+1. `FHC_DELEGATE_MODE` in the environment (per session),
+2. the first word of `~/.config/fhc-delegate/mode` (standing setting; delete the file to return to the default),
+3. default `random`: a fair coin per task, so the logged runs are an unbiased sample.
+
+Modes: `random`, `fhc` (always delegate), `stock` (never delegate). Anything else makes the script exit 2; do not guess, ask the user. If the user names an arm for a task in words, use it and log mode=`user`.
+
+## Show which arm ran (visible in any Claude Code front end)
+
+End the reply for every task that went through "Choose the arm" with one marker line, as plain text on its own line, so it shows in the desktop app, the terminal and the VS Code panel alike:
+
+- Delegated: `Ran on: fhc (mode random) · sonnet-5-5 · $0.30 · 54 s` (model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price).
+- Done in the thread: `Ran on: stock (mode random) · <thread model> · thread did the work` (thread model = what `get_session` reports as `session_context.model`; write `model unknown` if you did not read it; add the cost only if you measured it).
+- Mode says never delegate: `Ran on: stock (mode stock; delegation off) · <thread model>`.
+- Skipped because the task failed a check above: `Ran on: stock (not delegable: needs <skill/MCP/high-risk path/a decision from the user>) · <thread model>`.
+
+Use the mode exactly as `arm.sh` printed it, or `user` when the user named the arm. Never write a cost you did not read from a result. The marker is separate from the log line; write both.
+
+In a project thread (where only the posted message reaches the user), put the marker as the last line of the message you post, not in text outside it. Standing mode for threads the coordinator opens: only the file `~/.config/fhc-delegate/mode` reaches them reliably; an environment variable set in the user's terminal may not. `~/.claude/skills/fhc-delegate/arm.sh --show` prints the current mode and where it came from.
+
+## Routing from the coordinator
+
+Threads on a machine with fhc installed have this skill; cloud threads do not. The skill lives in the tidy-context repo (`skills/fhc-delegate/`) and `~/.claude/skills/fhc-delegate` links to it, so `fhc-update` updates fhc and this skill together; never edit a machine's copy by hand. The coordinator starts a qualifying task in such a thread and does not pick the arm; that thread runs `arm.sh` itself. Do not accept an arm passed in a brief unless it says the user asked for it (then mode `user`).
+
+## How to run it
+
+1. Fresh worktree from the repo's default branch, e.g. `origin/main` or `origin/master` (one per task). Run fhc inside it.
+2. Prompt file with: the task, the finish line, "do not commit, push, deploy or touch other directories", and "say plainly what you could not run; do not claim a pass you did not see".
+3. `fhc -p "$(cat prompt)" --model <model> --permission-mode acceptEdits --allowedTools "Bash" --output-format json`, in the background, with a Monitor on the result file. Use the cheapest model that fits (Sonnet 5.5 for mechanical fixes; Opus 5.5 only where judgement decides the result).
+4. Read the diff yourself. Re-run the tests the report names. Plant a failure in the code under test and confirm the new test catches it, as the repo rules require.
+5. Open the PR from the thread, following the project rules.
+
+## Isolation for review-style runs
+
+For runs that must not see other files (calibrations, blind reviews): clean `CLAUDE_CONFIG_DIR` with only the login symlink; Claude Code's Bash sandbox with `failIfUnavailable`, `allowUnsandboxedCommands: false`, a deny list for the home folder (`$HOME`), any mounted shares such as `/mnt`, and the scratch folder, and `sandbox.network.deniedDomains: ["*"]`. Only use `--permission-mode bypassPermissions` together with that sandbox, after a probe on the same flags shows: network blocked, home unreadable, case folder read-only. Bypass mode alone let the sandbox proxy open connections (measured 2026-12-10), and the auto-mode classifier will refuse a bypass run that is not set up this way or that the user has not asked for.
+
+## Measure it (every delegation)
+
+Append one JSON line per run to this machine's log (local, never committed), at the path `~/.claude/skills/fhc-delegate/arm.sh --log` prints. Fields: date, task, arm, mode (as printed by arm.sh, or `user`), model, fhc cost and turns from the JSON result, the thread's own cost for the same stretch (`bench/sessions.py` where that machine has it; otherwise write `null` and say it was not measured), wall time, and whether the diff was accepted as is. After about 20 delegations, compare with stock sessions of similar tasks. Until then, report only what the log shows.
+
+## Evidence so far (all measured 2026-12-10, list-price cost, one run each)
+
+- Contrast fix (small): fhc $0.30, stock $0.51. Thread's own cost for that stretch: $0.93 (includes work that was not delegation).
+- Fix plus test (medium): fhc $0.545, stock $0.578; neither could run its test (no database).
+- 8 review cases, Opus 5.5, no denied commands: fhc $4.89, stock $5.89; fhc about 22% fewer no-cache tokens; fhc slower (slowest session 127.4 s vs 101.7 s). Catch rate equal (5 of 6 each).
+- Not measured: savings inside a long thread; hand-off overhead on its own; variance across repeats.

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# fhc-update: bring this machine's fhc and fhc-delegate skill up to date from the one tidy-context clone.
+#
+#   fhc-update            git pull --ff-only, print the new commits, then check the links below
+#   fhc-update --links    only (re)make the links, no pull (the install step)
+#
+# Links made, each pointing into this clone, so there is one copy per machine and nothing to edit by hand:
+#   ~/.local/bin/{fhc,fhc-undo,fhc-history,fhc-update}  and  ~/.claude/skills/fhc-delegate
+# A real folder already at ~/.claude/skills/fhc-delegate (an old hand copy) is moved to ~/.cache/fhc/old-skill-TIME,
+# not deleted. Refuses to pull over local changes or a branch other than main.
+set -euo pipefail
+repo="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")"
+bin="${FHC_BIN_DIR:-$HOME/.local/bin}"
+skills="${FHC_SKILLS_DIR:-$HOME/.claude/skills}"
+
+if [ "${1:-}" != "--links" ]; then
+  [ $# -eq 0 ] || { echo "usage: fhc-update [--links]" >&2; exit 2; }
+  branch="$(git -C "$repo" rev-parse --abbrev-ref HEAD)"
+  if [ "$branch" != "main" ]; then echo "fhc-update: $repo is on '$branch', not main; not pulling" >&2; exit 1; fi
+  if [ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]; then
+    echo "fhc-update: $repo has local changes; not pulling:" >&2; git -C "$repo" status --short --untracked-files=no >&2; exit 1
+  fi
+  old="$(git -C "$repo" rev-parse HEAD)"
+  git -C "$repo" pull -q --ff-only
+  new="$(git -C "$repo" rev-parse HEAD)"
+  if [ "$old" = "$new" ]; then echo "fhc-update: already up to date ($(git -C "$repo" log -1 --format=%h))"
+  else echo "fhc-update: $(git -C "$repo" log -1 --format=%h "$old") -> $(git -C "$repo" log -1 --format=%h)"; git -C "$repo" log --oneline "$old..$new"; fi
+  exec "$repo/tools/fhc-update" --links     # the links as the pulled version makes them
+fi
+
+mkdir -p "$bin" "$skills"
+ln -sfn "$repo/fhc" "$bin/fhc"
+for t in fhc-undo fhc-history fhc-update; do ln -sfn "$repo/tools/$t" "$bin/$t"; done
+dest="$skills/fhc-delegate"
+if [ -d "$dest" ] && [ ! -L "$dest" ]; then
+  keep="$HOME/.cache/fhc/old-skill-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$(dirname "$keep")" && mv "$dest" "$keep"
+  echo "fhc-update: moved the old hand copy of the skill to $keep"
+fi
+ln -sfn "$repo/skills/fhc-delegate" "$dest"
+echo "fhc-update: links point at $repo (fhc, fhc-undo, fhc-history, fhc-update, skill fhc-delegate)"

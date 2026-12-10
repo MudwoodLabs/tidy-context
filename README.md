@@ -15,9 +15,15 @@ Requires `claude` (Claude Code), `python3` and `git`. macOS or Linux (Windows: W
 
 ```bash
 git clone https://github.com/MudwoodLabs/tidy-context.git ~/tools/tidy-context
-mkdir -p ~/.local/bin && ln -sf ~/tools/tidy-context/fhc ~/.local/bin/fhc   # ~/.local/bin on PATH
-ln -sf ~/tools/tidy-context/tools/fhc-undo ~/tools/tidy-context/tools/fhc-history ~/.local/bin/
+~/tools/tidy-context/tools/fhc-update --links    # ~/.local/bin on PATH
 ```
+
+That links `fhc`, `fhc-undo`, `fhc-history` and `fhc-update` into `~/.local/bin`, and the `fhc-delegate` skill
+(`skills/fhc-delegate/`) into `~/.claude/skills/`, all pointing into the clone: one copy per machine, nothing to
+edit by hand. An existing real `~/.claude/skills/fhc-delegate` folder is moved to `~/.cache/fhc/old-skill-TIME`.
+
+To update later, run `fhc-update`: it pulls main (fast-forward only; it refuses over local changes or another
+branch), prints the new commits and remakes the links. Sessions already running keep the old version until restarted.
 
 `fhc-undo` restores the project to how it was at the start or end of any turn. Snapshots are **off by default**
 (`FHC_SNAPSHOT=1` turns them on): `fhc-undo restore` is experimental and being redesigned, because review found
