@@ -22,6 +22,13 @@ That links `fhc`, `fhc-undo`, `fhc-history` and `fhc-update` into `~/.local/bin`
 (`skills/fhc-delegate/`) into `~/.claude/skills/`, all pointing into the clone: one copy per machine, nothing to
 edit by hand. An existing real `~/.claude/skills/fhc-delegate` folder is moved to `~/.cache/fhc/old-skill-TIME`.
 
+Keeping private details out: this repo is public. `tools/check-private.py` refuses real home paths, private IP
+addresses, email addresses, credentials and the entries of a private list (names, machine and project names; never
+committed). It runs as a git hook before every commit in a clone set up by `fhc-update` (list in
+`~/.config/tidy-context/private-patterns`) and as the required `scan` check on every PR (list in the
+`PRIVATE_PATTERNS` repository secret), which also scans the PR title and description and runs gitleaks. Its output
+names where a hit is, never the matched text.
+
 To update later, run `fhc-update`: it pulls main (fast-forward only; it refuses over local changes or another
 branch), prints the new commits and remakes the links. Sessions already running keep the old version until restarted.
 

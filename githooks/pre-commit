@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Refuse a commit whose staged lines carry private details (tools/check-private.py). Installed by
+# `fhc-update --links` (git config core.hooksPath githooks). The list is ~/.config/tidy-context/private-patterns.
+exec python3 "$(git rev-parse --show-toplevel)/tools/check-private.py" --staged --show
