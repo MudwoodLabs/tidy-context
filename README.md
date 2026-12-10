@@ -78,10 +78,11 @@ first, fhc's (session id, meter, and undo snapshots when `FHC_SNAPSHOT=1`) alway
 `disableAllHooks`, fhc's hooks stop too and fhc says so. Your permission rules reach Claude Code unchanged. A
 missing file or bad JSON stops fhc with exit 2.
 
-Nothing is added to the project. `fhc` reads the project's `AGENTS.md`, or `CLAUDE.md` / `.claude/CLAUDE.md` where
-a directory has none, from the filesystem root down to the current directory, and puts them in the system prompt (Claude Code does not
-load the project's CLAUDE.md under `--system-prompt`). `~/.claude/CLAUDE.md` and auto-memory are not added: Claude
-Code loads those itself even under `--system-prompt`, so they count toward your context as in plain `claude`. Per-run files go to
+Nothing is added to the project. `fhc` reads each `AGENTS.md` from the filesystem root down to the current directory and
+puts them in the system prompt, as FreeHand does. Claude Code loads the rest itself even under `--system-prompt`
+(measured on 2.1.310): `~/.claude/CLAUDE.md`, auto-memory and the project's `CLAUDE.md` / `.claude/CLAUDE.md` /
+`CLAUDE.local.md`, so fhc does not add them again and they count toward your context as in plain `claude`. A
+directory with both `AGENTS.md` and `CLAUDE.md` sends both. Per-run files go to
 `~/.cache/fhc/runs/<time>-<pid>/`: `session_id`, `sessions.tsv` (each session run: time, id, exit code),
 `checks.tsv` and `check-N.log` (finish checks: time, run, session, exit code, output), `handoffs.tsv` and
 `handoff-N.md` (time, from, to, note bytes, note), and with the proxy `transcript.json` and `proxy.log`. The run
