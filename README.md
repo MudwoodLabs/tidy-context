@@ -292,4 +292,4 @@ The benchmark harness and raw results are not part of this release. Numbers will
 
 `prompt.md` is adapted from FreeHand's `src/freehand/prompt.md` (commit `67dfee3`), and the meter's price table from
 its `src/freehand/runtime/agent.py`. FreeHand is MIT-licensed, Copyright (c) Microsoft Corporation; its licence is
-in `LICENSE-freehand`.
+in `LICENSE-freehand`. The rest is MIT, Copyright (c) 2026 Mudwood Labs (`LICENSE`).
