@@ -7,6 +7,10 @@ description: Hand a well-specified, Bash-only coding or review task from a threa
 
 Status: written from three trials on 2026-12-10; not a tested policy, the evidence is listed at the end.
 
+## Scope (set by the user, 2026-12-10)
+
+On every one of the user's machines where this skill is installed, every task goes through this skill, with no exceptions. That includes a session that a cloud thread starts on that machine, and hands-on work done in the thread itself. A task that fails a check below is still not skipped silently: it ends with the `Ran on: stock (not delegable: …)` marker. A session on a machine where the skill is not installed says so in its report. Every brief to a session on one of the user's machines, from a coordinator or a cloud thread, states this rule.
+
 ## Delegate when ALL of these hold
 
 - The task is specified well enough to be one prompt with a stated finish line (a fix plus a test, a review verdict, a measurement).
@@ -38,9 +42,13 @@ Modes: `random`, `fhc` (always delegate), `stock` (never delegate). Anything els
 End the reply for every task that went through "Choose the arm" with one marker line, as plain text on its own line, so it shows in the desktop app, the terminal and the VS Code panel alike:
 
 - Delegated: `Ran on: fhc (mode random) · sonnet-5-5 · $0.30 · 54 s` (model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price).
-- Done in the thread: `Ran on: stock (mode random) · <thread model> · thread did the work` (thread model = what `get_session` reports as `session_context.model`; write `model unknown` if you did not read it; add the cost only if you measured it).
-- Mode says never delegate: `Ran on: stock (mode stock; delegation off) · <thread model>`.
-- Skipped because the task failed a check above: `Ran on: stock (not delegable: needs <skill/MCP/high-risk path/a decision from the user>) · <thread model>`.
+- Done in the thread: `Ran on: stock (mode random) · <thread model> · why: coin flip` (thread model = what `get_session` reports as `session_context.model`; write `model unknown` if you did not read it; add the cost only if you measured it).
+- Mode says never delegate: `Ran on: stock (mode stock) · <thread model> · why: delegation off`.
+- Skipped because the task failed a check above: `Ran on: stock (not delegable) · <thread model> · why: <short reason>`, a few words naming the check it failed, in the project's own terms where it has them: `high-risk path (Tier 2)`, `needs MCP`, `needs a skill`, `needs the browser`, `needs a decision from the user`, `not checkable by running something`.
+
+- The user named stock for this task: `Ran on: stock (mode user) · <thread model> · why: user chose`.
+
+Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell a coin flip from a task that could not be delegated.
 
 Use the mode exactly as `arm.sh` printed it, or `user` when the user named the arm. Never write a cost you did not read from a result. The marker is separate from the log line; write both.
 
@@ -48,12 +56,12 @@ In a project thread (where only the posted message reaches the user), put the ma
 
 ## Routing from the coordinator
 
-Threads on a machine with fhc installed have this skill; cloud threads do not. The skill lives in the tidy-context repo (`skills/fhc-delegate/`) and `~/.claude/skills/fhc-delegate` links to it, so `fhc-update` updates fhc and this skill together; never edit a machine's copy by hand. The coordinator starts a qualifying task in such a thread and does not pick the arm; that thread runs `arm.sh` itself. Do not accept an arm passed in a brief unless it says the user asked for it (then mode `user`).
+Threads on a machine with fhc installed have this skill; cloud threads do not, so a cloud thread that starts a session on such a machine tells it in the brief that this skill applies (see Scope). The skill lives in the tidy-context repo (`skills/fhc-delegate/`) and `~/.claude/skills/fhc-delegate` links to it, so `fhc-update` updates fhc and this skill together; never edit a machine's copy by hand. The coordinator starts a qualifying task in such a thread and does not pick the arm; that thread runs `arm.sh` itself. Do not accept an arm passed in a brief unless it says the user asked for it (then mode `user`).
 
 ## How to run it
 
 1. Fresh worktree from the repo's default branch, e.g. `origin/main` or `origin/master` (one per task). Run fhc inside it.
-2. Prompt file with: the task, the finish line, "do not commit, push, deploy or touch other directories", and "say plainly what you could not run; do not claim a pass you did not see".
+2. Prompt file with: the task, the finish line, "do not commit, push, deploy or touch other directories", "say plainly what you could not run; do not claim a pass you did not see", and "You are the delegated session: do this task yourself. Do not hand it to fhc, fhc-delegate or another session, and do not write a 'Ran on:' line; the session that sent this task reports the arm." The delegate loads the same CLAUDE.md files as the thread, so without that line a rule there that says to delegate work, or to end reports with the marker, applies to it too (seen 2026-12-10: a delegated run weighed delegating again and wrote its own marker, naming no arm).
    For a "does bug X happen" task, the claim is the thread's guess, so the brief must say so:
    - State it as a hypothesis ("I suspect X"), never as background fact.
    - Do not write the expected value or the assertion into the brief. Ask the worker to derive the expected value from the code's own accounting first, and to report `PREMISE: holds` or `PREMISE: fails` with the lines that show it, before writing any test.
