@@ -8,12 +8,12 @@ With --delegate the sub-session paragraph (prompt-delegate.md, with fhc-sub's ti
 follows prompt.md. A handoff paragraph (headless runs) comes before the project instructions; the --done
 paragraph, which changes from run to run, comes last so the rest of the prompt stays a stable cacheable prefix.
 
-Under --system-prompt Claude Code still loads the user's memory files (~/.claude/CLAUDE.md and auto-memory:
-measured 2026-12-09, a -p request with a 3-word system prompt cost 38,133 input tokens with a 23.3K-token user
-CLAUDE.md present), but not the project's CLAUDE.md (measured: same token count with and without one). So only
-the project files are added here, the way FreeHand adds them (docs/usage.md): from the filesystem root down to
-the working directory each directory's AGENTS.md, or its CLAUDE.md / .claude/CLAUDE.md where it has none.
-~/.claude/CLAUDE.md is skipped even if a directory walk reaches ~/.claude, so it is not sent twice.
+Under --system-prompt Claude Code still loads the user's memory files (~/.claude/CLAUDE.md and auto-memory) and
+the project's CLAUDE.md files: measured 2026-12-10 on Claude Code 2.1.310, a -p request with --system-prompt carried
+CLAUDE.md, .claude/CLAUDE.md and CLAUDE.local.md from the working directory and CLAUDE.md from a parent directory,
+but not AGENTS.md. (An earlier note here, from a 2026-12-09 token count, said the project's CLAUDE.md was not loaded;
+adding it here then sent it twice.) So only the file Claude Code leaves out is added, the way FreeHand adds project
+files (docs/usage.md): each directory's AGENTS.md, from the filesystem root down to the working directory.
 Usage: build_prompt.py PROMPT_MD [TRANSCRIPT_PATH] [--delegate] [--handoff] [--done CMD] [--headless]
   TRANSCRIPT_PATH  include the editable-transcript paragraph (proxy on); omitted = hook meter, no transcript
   --delegate       include the sub-session paragraph (fhc-sub)
@@ -48,9 +48,7 @@ def duration(seconds):
 
 def candidates(d):
     agents = os.path.join(d, "AGENTS.md")
-    if os.path.isfile(agents):
-        return [agents]
-    return [p for p in (os.path.join(d, "CLAUDE.md"), os.path.join(d, ".claude", "CLAUDE.md")) if os.path.isfile(p)]
+    return [agents] if os.path.isfile(agents) else []
 
 
 def main():
@@ -82,19 +80,14 @@ def main():
         prompt += "\n\n" + text.replace("{timeout}", duration(timeout))
     if a.handoff:
         prompt += "\n\n" + HANDOFF
-    # Every directory from the filesystem root down to the working directory, as Claude Code reads CLAUDE.md
-    # from the working directory upward (so a CLAUDE.md above the repository, such as a sandbox's, is kept).
+    # Every directory from the filesystem root down to the working directory (so an AGENTS.md above the
+    # repository, such as a sandbox's, is kept).
     cwd = os.path.realpath(os.getcwd())
     parts = [p for p in cwd.split(os.sep) if p]
     dirs = [os.sep] + [os.sep + os.path.join(*parts[:i]) for i in range(1, len(parts) + 1)]
     files = []
     for d in dirs:
         files += candidates(d)
-    # Claude Code loads the user-level file itself (see the docstring).
-    seen = {os.path.realpath(os.path.join(os.path.expanduser("~"), ".claude", "CLAUDE.md"))}
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        seen.add(os.path.realpath(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "CLAUDE.md")))
-    files = [f for f in files if not (os.path.realpath(f) in seen or seen.add(os.path.realpath(f)))]
     sections = []
     for f in files:
         sections.append(f"Instructions from {f}:\n\n" + open(f, encoding="utf-8").read().strip())
