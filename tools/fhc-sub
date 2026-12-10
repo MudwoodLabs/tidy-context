@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""fhc-sub: run a self-contained subtask in a headless fhc sub-session and print its final answer.
+
+  fhc-sub --model haiku|sonnet|opus|claude-... "task"
+  echo "task" | fhc-sub --model sonnet
+
+Only inside `fhc --delegate`, which writes the run's delegate file (mode 0400; hooks/fhc_settings.py) and exports
+FHC_DELEGATE_FILE (its path) and FHC_DELEGATE_TOKEN (a random token stored in it). The file holds:
+  permissions  the parent's permission flags, verbatim, as a JSON list (hooks/fhc_args.py INHERIT), plus
+               `--settings RUN_DIR/user-settings.json` when the parent had --settings of its own
+  dir          the parent's starting directory; the sub-session runs there
+  upstream     set when the parent runs its own proxy: the API base URL from before it ("-" = none)
+  depth        0: a parent; fhc-sub refuses anything else
+  run_dir      the parent's run directory: sub-usage.jsonl and sub-*.log go there
+fhc-sub refuses unless the file is a regular file owned by this user with mode 0400 and the token matches; no
+environment variable alone (FHC_DELEGATE_PERMISSIONS and the like) is read. It also refuses inside a sub-session:
+FHC_DELEGATE_DEPTH >= 1, or an fhc-sub process among its ancestors (/proc on Linux, ps elsewhere).
+
+None of this is a security boundary. Everything above is written by and readable to the same user account the
+model's Bash runs as, so a determined model can forge it (or run claude directly): allowing the model to run
+fhc-sub is equivalent to allowing it to run claude, with any permissions the account allows. fhc therefore refuses
+--delegate when the parent's Bash is restricted (unless FHC_DELEGATE_ANYWAY=1). The checks stop accidents and make
+a forged sub-session take deliberate work, nothing more.
+
+The sub-session is `fhc -p --model M --output-format json` plus exactly the parent's permission flags; the task
+goes on stdin. fhc-sub takes no flag but --model, refuses a parent that ran with bypassPermissions or
+--dangerously-skip-permissions (or an unknown mode or flag in the list), and adds no permission mode of its own:
+when the parent named none, the sub's mode comes from the same settings as the parent's. Other settings for the
+sub: FHC_SNAPSHOT=0 (the parent snapshots the folder), no --transcript, no --delegate, and ANTHROPIC_BASE_URL as
+the parent had it before its own proxy (under bench/run.sh: the bench proxy, so the bench counts sub-sessions).
+
+The sub-session is stopped after FHC_SUB_TIMEOUT seconds (default 900): SIGTERM to its process group, then SIGKILL
+to whatever is left of the group 5 s later (at once if nothing is). If fhc-sub itself gets SIGTERM, SIGINT or SIGHUP
+it stops the sub-session the same way.
+
+Prints the sub-session's result text on stdout, one line `[sub] model ... cost $... turns ...` on stderr, and
+appends a row to $FHC_RUN_DIR/sub-usage.jsonl. Cost is priced with harness_proxy.usage_cost(), as the meter does:
+per API response from the sub-session's JSONL when Claude Code wrote one (cost_source "session-jsonl"), else from
+the result's per-model totals ("model-usage"; the long-context tier cannot be told apart there), else Claude
+Code's own total_cost_usd ("claude-total"). Exit status: the sub-session's, 124 on timeout, 2 on refusal.
+"""
+import glob
+import json
+import os
+import re
+import hmac
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(ROOT, "hooks"))
+from fhc_args import INHERIT, VALUE, VARIADIC  # noqa: E402
+
+FHC = os.path.join(ROOT, "fhc")
+ALIASES = {"haiku", "sonnet", "opus"}
+MODEL_ID = re.compile(r"^claude-[a-z0-9][a-z0-9.-]*$")
+# Modes a sub-session may inherit. bypassPermissions never; a mode this list does not know is refused too.
+MODES = {"default", "manual", "acceptEdits", "plan", "dontAsk", "auto"}
+USAGE = 'usage: fhc-sub --model haiku|sonnet|opus|claude-... "task"   (or the task on stdin)'
+
+
+class Refuse(Exception):
+    pass
+
+
+def parse_cli(argv):
+    """(model, task words). Only --model is accepted: permissions come from the parent session, not from here."""
+    model, words, i = None, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--":
+            words += argv[i + 1:]
+            break
+        if a in ("--model", "-m"):
+            if i + 1 >= len(argv):
+                raise Refuse("--model needs a value")
+            model, i = argv[i + 1], i + 2
+            continue
+        if a.startswith("--model="):
+            model, i = a.partition("=")[2], i + 1
+            continue
+        if a in ("-h", "--help"):
+            print(USAGE)
+            sys.exit(0)
+        if a.startswith("-") and a != "-":
+            raise Refuse(f"unknown option {a!r}: fhc-sub takes only --model; the sub-session's permissions are "
+                         "the parent's (put a task that starts with '-' after '--' or on stdin)")
+        words.append(a)
+        i += 1
+    if not model:
+        raise Refuse("--model is required: " + USAGE)
+    if model not in ALIASES and not MODEL_ID.match(model):
+        raise Refuse(f"model must be haiku, sonnet, opus or a claude-* id, not {model!r}")
+    return model, words
+
+
+def check_inherit(args):
+    """The parent's permission flags, checked; returns the list to pass. Refuses bypass, unknown modes and any flag
+    outside INHERIT (and the one --settings fhc adds)."""
+    if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+        raise Refuse("the inherited permission flags are not a JSON list of strings")
+    mode, i = None, 0
+    while i < len(args):
+        a = args[i]
+        name, eq, val = a.partition("=")
+        if not a.startswith("--") or name not in INHERIT | {"--settings"}:
+            raise Refuse(f"unexpected entry {a!r} in the inherited permission flags")
+        if name == "--dangerously-skip-permissions":
+            raise Refuse("the parent session runs with --dangerously-skip-permissions; fhc-sub does not pass "
+                         "bypassPermissions to a sub-session")
+        j = i + 1
+        values = [val] if eq else []
+        if not eq and name in VALUE and j < len(args):
+            values, j = [args[j]], j + 1
+        elif not eq and name in VARIADIC:
+            while j < len(args) and not args[j].startswith("-"):
+                values.append(args[j])
+                j += 1
+        if name == "--permission-mode":
+            mode = values[0] if values else ""
+            if mode == "bypassPermissions":
+                raise Refuse("the parent session runs in bypassPermissions mode; fhc-sub does not pass it to a "
+                             "sub-session")
+            if mode not in MODES:
+                raise Refuse(f"unknown inherited permission mode {mode!r}")
+        i = j
+    return list(args)
+
+
+def load_delegate(path, token):
+    """The delegate file fhc --delegate wrote, checked (see the module docstring)."""
+    if not path or not token:
+        raise Refuse("fhc-sub runs only inside a session started with fhc --delegate")
+    try:
+        st = os.lstat(path)
+    except OSError:
+        raise Refuse(f"the delegate file {path!r} does not exist")
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o400:
+        raise Refuse(f"the delegate file {path!r} is not a regular file of yours with mode 0400")
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        raise Refuse(f"the delegate file {path!r} cannot be read as JSON")
+    if not isinstance(d, dict) or not isinstance(d.get("token"), str) \
+            or not hmac.compare_digest(d["token"].encode(), token.encode()):
+        raise Refuse("the delegate token does not match the delegate file")
+    if d.get("depth") != 0:
+        raise Refuse("the delegate file is not a parent session's; a sub-session cannot start sub-sessions")
+    for k in ("dir", "run_dir"):
+        if not isinstance(d.get(k), str) or not os.path.isabs(d[k]):
+            raise Refuse(f"the delegate file has no absolute {k!r}")
+    if d.get("upstream") is not None and not isinstance(d["upstream"], str):
+        raise Refuse("the delegate file's 'upstream' is not a string")
+    return d
+
+
+def is_fhc_sub(argv):
+    return any(os.path.basename(a) == "fhc-sub" for a in argv[:2])
+
+
+def ancestors():
+    """[(pid, argv)] of this process's ancestors, nearest first."""
+    out, pid, seen = [], os.getppid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        if os.path.isdir("/proc/%d" % pid):
+            try:
+                with open("/proc/%d/cmdline" % pid, "rb") as f:
+                    argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+                with open("/proc/%d/stat" % pid) as f:
+                    ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                break
+        else:
+            r = subprocess.run(["ps", "-o", "ppid=", "-o", "args=", "-p", str(pid)], capture_output=True,
+                               text=True)
+            parts = r.stdout.strip().split()
+            if r.returncode != 0 or not parts or not parts[0].isdigit():
+                break
+            ppid, argv = int(parts[0]), parts[1:]
+        out.append((pid, argv))
+        pid = ppid
+    return out
+
+
+def nesting():
+    """The pid of an fhc-sub among this process's ancestors, or None."""
+    for pid, argv in ancestors():
+        if is_fhc_sub(argv):
+            return pid
+    return None
+
+
+def objects(text):
+    """Every JSON object in text, in order (a sub-session that handed off prints one result per session)."""
+    dec, i, out = json.JSONDecoder(), 0, []
+    while True:
+        j = text.find("{", i)
+        if j < 0:
+            return out
+        try:
+            o, i = dec.raw_decode(text, j)
+            out.append(o)
+        except ValueError:
+            i = j + 1
+
+
+def session_file(sid):
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    hits = glob.glob(os.path.join(glob.escape(base), "projects", "*", glob.escape(sid) + ".jsonl"))
+    return hits[0] if hits else None
+
+
+def price(results):
+    """(cost_usd or None, cost_source)."""
+    from harness_proxy import usage_cost
+    from meter import responses
+    sids = [r.get("session_id") for r in results]
+    files = [session_file(s) for s in sids if s]
+    if sids and all(files):
+        cost = 0.0
+        for f in files:
+            for model, u in responses(f)[0]:
+                c = usage_cost(model, u)
+                if c is None:
+                    cost = None
+                    break
+                cost += c
+            if cost is None:
+                break
+        if cost is not None:
+            return cost, "session-jsonl"
+    cost = 0.0
+    for r in results:
+        mu = r.get("modelUsage") or {}
+        if not mu:
+            cost = None
+            break
+        for model, m in mu.items():
+            u = {"input_tokens": m.get("inputTokens"), "output_tokens": m.get("outputTokens"),
+                 "cache_read_input_tokens": m.get("cacheReadInputTokens"),
+                 "cache_creation_input_tokens": m.get("cacheCreationInputTokens")}
+            if "cacheCreationEphemeral5mInputTokens" in m or "cacheCreationEphemeral1hInputTokens" in m:
+                u["cache_creation"] = {"ephemeral_5m_input_tokens": m.get("cacheCreationEphemeral5mInputTokens"),
+                                       "ephemeral_1h_input_tokens": m.get("cacheCreationEphemeral1hInputTokens")}
+            c = usage_cost(model, u)
+            if c is None:
+                cost = None
+                break
+            cost += c
+        if cost is None:
+            break
+    if results and cost is not None:
+        return cost, "model-usage"
+    totals = [r.get("total_cost_usd") for r in results]
+    if results and all(isinstance(t, (int, float)) for t in totals):
+        return float(sum(totals)), "claude-total"
+    return None, None
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def kill_group(proc, grace=5.0):
+    """SIGTERM the sub-session's process group, wait up to grace seconds for the whole group (not only fhc) to go,
+    then SIGKILL whatever is left of it: a child that ignores SIGTERM is not left running."""
+    pgid = proc.pid                  # start_new_session: the group id is fhc's pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+    deadline = time.time() + grace
+    while time.time() < deadline:
+        proc.poll()                  # reap fhc, so a zombie leader does not count as alive
+        if proc.returncode is not None and not group_alive(pgid):
+            break
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+    proc.wait()
+
+
+def main():
+    try:
+        env = os.environ
+        try:
+            depth = int(env.get("FHC_DELEGATE_DEPTH") or 0)
+        except ValueError:
+            raise Refuse("FHC_DELEGATE_DEPTH is not a number")
+        if depth >= 1:
+            raise Refuse("this is already a sub-session (FHC_DELEGATE_DEPTH="
+                         f"{depth}); a sub-session cannot start sub-sessions")
+        outer = nesting()
+        if outer:
+            raise Refuse(f"fhc-sub (pid {outer}) is among this process's ancestors; a sub-session cannot start "
+                         "sub-sessions")
+        delegate = load_delegate(env.get("FHC_DELEGATE_FILE"), env.get("FHC_DELEGATE_TOKEN"))
+        model, words = parse_cli(sys.argv[1:])
+        inherit = check_inherit(delegate.get("permissions"))
+        task = " ".join(words)
+        if not task.strip() and not sys.stdin.isatty():
+            task = sys.stdin.read()
+        if not task.strip():
+            raise Refuse("no task given: " + USAGE)
+        try:
+            timeout = float(env.get("FHC_SUB_TIMEOUT") or 900)
+        except ValueError:
+            raise Refuse("FHC_SUB_TIMEOUT is not a number")
+    except Refuse as e:
+        print(f"fhc-sub: {e}", file=sys.stderr)
+        return 2
+
+    run_dir = delegate["run_dir"]
+    os.makedirs(run_dir, exist_ok=True)
+    workdir = delegate["dir"]
+    parent_session = None
+    try:
+        parent_session = open(os.path.join(run_dir, "session_id")).read().strip() or None
+    except OSError:
+        pass
+
+    sub_env = {k: v for k, v in env.items()
+               if k not in ("FHC_DELEGATE_FILE", "FHC_DELEGATE_TOKEN", "FHC_DELEGATE_PERMISSIONS",
+                            "FHC_DELEGATE_DIR", "FHC_DELEGATE_UPSTREAM", "FHC_RUN_DIR", "FHC_HANDOFF")}
+    sub_env.update(FHC_DELEGATE="0", FHC_DELEGATE_DEPTH=str(depth + 1), FHC_SNAPSHOT="0", FHC_TRANSCRIPT="0")
+    up = delegate.get("upstream")
+    if up == "-":
+        sub_env.pop("ANTHROPIC_BASE_URL", None)
+    elif up:
+        sub_env["ANTHROPIC_BASE_URL"] = up
+
+    cmd = [FHC, "-p", "--model", model, "--output-format", "json"] + inherit
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    log_path = os.path.join(run_dir, f"sub-{stamp}-{os.getpid()}.log")
+    t0 = time.time()
+    timed_out = False
+    with open(log_path, "w") as log:
+        proc = subprocess.Popen(cmd, cwd=workdir, env=sub_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=log, text=True, start_new_session=True)
+
+        def stop(signum, _frame):
+            kill_group(proc)
+            sys.exit(128 + signum)
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, stop)
+        try:
+            out, _ = proc.communicate(task, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            kill_group(proc)
+            out = proc.stdout.read() if proc.stdout else ""
+    seconds = time.time() - t0
+    rc = proc.returncode
+
+    results = [o for o in objects(out or "") if isinstance(o, dict) and o.get("type") == "result"]
+    cost, source = price(results)
+    model_usage = {}
+    for r in results:
+        for m, u in (r.get("modelUsage") or {}).items():
+            model_usage.setdefault(m, []).append(u)
+    last = results[-1] if results else {}
+    turns = sum(r.get("num_turns") or 0 for r in results) if results else None
+    totals = [r.get("total_cost_usd") for r in results if isinstance(r.get("total_cost_usd"), (int, float))]
+    row = {
+        "t": round(t0, 3), "model": model, "models": sorted(model_usage), "parent_session": parent_session,
+        "session_id": last.get("session_id"), "session_ids": [r.get("session_id") for r in results],
+        "usage": last.get("usage") if len(results) == 1 else [r.get("usage") for r in results],
+        "model_usage": model_usage, "total_cost_usd": sum(totals) if totals else None,
+        "cost_usd": cost, "cost_source": source, "num_turns": turns,
+        "duration_ms": sum(r.get("duration_ms") or 0 for r in results) if results else None,
+        "wall_seconds": round(seconds, 2), "exit_code": rc, "timed_out": timed_out,
+        "is_error": bool(timed_out or rc != 0 or not results or last.get("is_error")),
+        "log": log_path,
+    }
+    with open(os.path.join(run_dir, "sub-usage.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(row) + "\n")
+
+    shown = ",".join(row["models"]) or model
+    c = f"${cost:.4f}" if cost is not None else "unknown"
+    print(f"[sub] model {shown} cost {c} turns {turns if turns is not None else '?'} time {seconds:.0f}s"
+          + (f" (priced from {source})" if source else ""), file=sys.stderr)
+    if timed_out:
+        print(f"fhc-sub: the sub-session did not finish within {timeout:g} s and was stopped (log: {log_path})",
+              file=sys.stderr)
+        return 124
+    if last.get("result") is not None:
+        text = last["result"]
+        sys.stdout.write(text if text.endswith("\n") else text + "\n")
+    if rc != 0 or not results or last.get("is_error"):
+        tail = ""
+        try:
+            tail = "".join(open(log_path, errors="replace").readlines()[-10:])
+        except OSError:
+            pass
+        print(f"fhc-sub: the sub-session failed (exit {rc}; log: {log_path})" + (f"\n{tail}" if tail else ""),
+              file=sys.stderr)
+        return rc if rc else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

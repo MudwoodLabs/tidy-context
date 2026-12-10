@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Run fhc under the Claude Code VS Code extension's chat panel.
+
+Set in VS Code's settings.json (absolute path; `~` is not expanded):
+    "claudeCode.claudeProcessWrapper": "/Users/YOU/tools/tidy-context/tools/fhc-vscode"
+
+The extension starts the wrapper with its bundled `claude` binary's path as an argument (when it has one), then
+its own flags. This script:
+- takes that binary path out and hands it to fhc as FHC_CLAUDE, so fhc runs the extension's own claude version;
+- drops the extension's --system-prompt / --system-prompt-file and --tools, which would otherwise replace fhc's
+  (Claude Code uses the last value given); --append-system-prompt and everything else pass through;
+- sets FHC_PANEL=1: the panel is a person's session even though it runs claude in print/stream mode, so fhc
+  offers no handoff and runs no finish-check loop;
+- logs the arguments it received and what it ran to ~/.cache/fhc/vscode/ (no environment, no message text: the
+  panel sends messages on stdin, which passes straight through).
+
+FHC_VSCODE_OFF=1 (set in the environment VS Code starts with) runs the extension's claude unchanged, as if no
+wrapper were set.
+"""
+import datetime
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+FHC = os.path.join(HERE, "fhc")
+DROP = {"--system-prompt", "--system-prompt-file", "--tools"}   # each takes a value (--tools: one or more)
+# Claude Code subcommands (claude --help, 2.1.340) and info flags: not a chat session, so they go straight to the
+# extension's claude, untouched (the extension runs e.g. `claude auth status --json`).
+SUBCOMMANDS = {"accept-program", "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import", "install",
+               "logs", "mcp", "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop", "kill",
+               "ultrareview", "update", "upgrade", "help", "config", "migrate-installer"}
+INFO = {"--version", "-v", "--help", "-h"}
+
+
+def passthrough(args):
+    """True if args (the extension's, binary removed) are a subcommand or an info flag, not a session."""
+    return bool(args) and (args[0] in SUBCOMMANDS or all(a in INFO for a in args))
+
+
+def split(argv):
+    """(claude binary or None, the extension's flags with fhc-conflicting ones removed, the dropped ones)."""
+    binary = None
+    if argv and not argv[0].startswith("-") and os.path.isfile(argv[0]) and os.access(argv[0], os.X_OK):
+        binary, argv = argv[0], argv[1:]
+    keep, dropped, i = [], [], 0
+    while i < len(argv):
+        a = argv[i]
+        name = a.split("=", 1)[0]
+        if name in DROP:
+            dropped.append(a)
+            i += 1
+            if "=" not in a:
+                if name == "--tools":                       # variadic: every value up to the next flag
+                    while i < len(argv) and not argv[i].startswith("-"):
+                        dropped.append(argv[i]); i += 1
+                elif i < len(argv):
+                    dropped.append(argv[i]); i += 1
+            continue
+        if a == "--":
+            keep.extend(argv[i:])
+            break
+        keep.append(a)
+        i += 1
+    return binary, keep, dropped
+
+
+def log(record):
+    try:
+        base = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "fhc", "vscode")
+        os.makedirs(base, exist_ok=True)
+        with open(os.path.join(base, "launches.jsonl"), "a") as f:
+            f.write(json.dumps(record) + "\n")
+    except OSError:
+        pass
+
+
+def main():
+    binary, keep, dropped = split(sys.argv[1:])
+    rest = sys.argv[1 + (binary is not None):]
+    off = os.environ.get("FHC_VSCODE_OFF") == "1" or passthrough(rest)
+    record = {"time": datetime.datetime.now().isoformat(timespec="seconds"), "cwd": os.getcwd(),
+              "received": sys.argv[1:], "binary": binary, "dropped": [] if off else dropped,
+              "mode": ("passthrough" if passthrough(rest) else "off") if off else "fhc"}
+    if off:
+        cmd = [binary or "claude", *rest]
+    else:
+        cmd = [FHC, *keep]
+        if binary:
+            os.environ["FHC_CLAUDE"] = binary
+        os.environ["FHC_PANEL"] = "1"
+    record["ran"] = cmd
+    log(record)
+    try:
+        os.execvp(cmd[0], cmd)
+    except OSError as e:
+        sys.exit(f"fhc-vscode: cannot start {cmd[0]}: {e}")
+
+
+if __name__ == "__main__":
+    main()

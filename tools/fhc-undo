@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""fhc-undo: inspect and roll back the per-turn snapshots made by hooks/snapshot.py.
+
+  fhc-undo list [-n COUNT]      sessions and recent snapshots (newest first)
+  fhc-undo diff [N] [--session S]             what turn N (1 = last) of a session changed
+  fhc-undo restore [N] [--session S] [--yes]  put the working tree back to the start of turn N
+  fhc-undo enable               turn snapshots back on after repeated timeouts
+
+Turns are numbered per session; the default session is the most recent one.
+restore only changes or deletes a path whose current content is in the safety
+snapshot it records first ("restore" kind; undo the restore with
+`fhc-undo restore --to ID`); anything else (too large, ignored, special) is kept.
+The project's .git is never touched.
+Options: --project DIR (default: git root of cwd, else nearest snapshotted parent).
+"""
+import argparse
+import importlib.util
+import os
+import stat
+import subprocess
+import sys
+import time
+
+
+def load_snapshot_module():
+    here = os.path.dirname(os.path.realpath(__file__))
+    cands = [os.environ.get("FHC_HOOKS_DIR"), os.path.join(here, "..", "hooks"), here]
+    for d in cands:
+        if d and os.path.isfile(os.path.join(d, "snapshot.py")):
+            spec = importlib.util.spec_from_file_location("fhc_snapshot", os.path.join(d, "snapshot.py"))
+            m = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(m)
+            return m
+    sys.exit("fhc-undo: cannot find hooks/snapshot.py")
+
+
+snap = load_snapshot_module()
+
+
+def find_store(project):
+    if project:
+        root = os.path.realpath(project)
+    else:
+        root = snap.project_root(os.getcwd())
+    d = root
+    while True:
+        st = snap.Store(d)
+        if st.exists():
+            return st
+        if project or os.path.dirname(d) == d:
+            break
+        d = os.path.dirname(d)
+    sys.exit("fhc-undo: no snapshots recorded for %s (store would be %s). fhc takes snapshots only when "
+             "FHC_SNAPSHOT=1 is set." % (root, snap.Store(root).dir))
+
+
+def fmt_time(t):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t))
+
+
+def build_turns(snaps):
+    turns = []
+    for s in snaps:
+        if s["kind"] == "start":
+            turns.append({"start": s, "end": None, "session": s["session"]})
+        elif s["kind"] == "end":
+            for t in reversed(turns):
+                if t["start"]["session"] == s["session"]:
+                    if t["end"] is None:
+                        t["end"] = s
+                    break
+    return turns
+
+
+def sessions_newest_first(snaps):
+    """Session ids that recorded turns, the one with the most recent snapshot first."""
+    last = {}
+    for i, s in enumerate(snaps):
+        if s["kind"] in ("start", "end"):
+            last[s["session"]] = i
+    return sorted(last, key=lambda k: -last[k])
+
+
+def turn_numbers(turns):
+    """{start ref: n}: turns are numbered per session, 1 = that session's last turn."""
+    num, seen = {}, {}
+    for t in reversed(turns):
+        n = seen[t["session"]] = seen.get(t["session"], 0) + 1
+        num[t["start"]["ref"]] = n
+        if t["end"]:
+            num[t["end"]["ref"]] = n
+    return num
+
+
+def pick_session(snaps, wanted):
+    sessions = sessions_newest_first(snaps)
+    if not sessions:
+        sys.exit("fhc-undo: no turns recorded")
+    if not wanted:
+        return sessions[0], False
+    hits = [s for s in sessions if s == wanted] or [s for s in sessions if s.startswith(wanted)]
+    if len(hits) != 1:
+        sys.exit("fhc-undo: --session %s matches %s; sessions: %s" % (
+            wanted, "nothing" if not hits else "several", ", ".join(sessions)))
+    return hits[0], True
+
+
+def get_turn(store, n, wanted_session):
+    snaps = store.snapshots()
+    session, explicit = pick_session(snaps, wanted_session)
+    turns = [t for t in build_turns(snaps) if t["session"] == session]
+    if n < 1 or n > len(turns):
+        sys.exit("fhc-undo: turn %d of session %s not available (%d recorded)"
+                 % (n, session, len(turns)))
+    return turns[-n], session, explicit, snaps
+
+
+def disabled_notice(store):
+    d = store.disabled()
+    if not d:
+        return None
+    since = (" since %s" % fmt_time(d["time"])) if isinstance(d.get("time"), (int, float)) else ""
+    return ("Snapshots are OFF for %s%s: %s.\nNothing new is recorded until you run `fhc-undo "
+            "enable` (files hashed so far are kept, so the next attempt resumes; raising "
+            "FHC_SNAPSHOT_TIMEOUT or ignoring large directories helps). Log: %s"
+            % (store.root, since, d.get("reason", "?"), store.logfile))
+
+
+def cmd_list(store, args):
+    note = disabled_notice(store)
+    if note:
+        print(note + "\n")
+    snaps = store.snapshots()
+    turns = build_turns(snaps)
+    num = turn_numbers(turns)
+    sessions = sessions_newest_first(snaps)
+    if sessions:
+        print("Sessions, most recent first (`restore N` / `diff N` use the first unless --session):")
+        for s in sessions:
+            k = sum(1 for t in turns if t["session"] == s)
+            last = max(x["time"] for x in snaps if x["session"] == s)
+            print("  %-36s %3d turn(s), last %s" % (s, k, fmt_time(last)))
+        print()
+    rows = []
+    prev = None
+    for s in snaps:
+        n = len(store.diff_names(prev["tree"] if prev else None, s["tree"])) if prev else None
+        rows.append((s, n))
+        prev = s
+    print("%-5s %-19s %-9s %-8s %-6s %s" % ("TURN", "TIME", "SESSION", "KIND", "FILES", "ID (for restore --to)"))
+    for s, n in list(reversed(rows))[:args.n]:
+        print("%-5s %-19s %-9s %-8s %-6s %s" % (num.get(s["ref"], "-"), fmt_time(s["time"]),
+              s["session"][:8], s["kind"], "-" if n is None else n, s["ref"].split("/")[-1]))
+    if not snaps:
+        print("(no snapshots)")
+
+
+def turn_trees(store, n, session):
+    t, session, _, _ = get_turn(store, n, session)
+    if t["end"]:
+        return t, t["end"]["tree"], "end of turn"
+    return t, store.current_tree()[0], "working tree now (turn has no end snapshot)"
+
+
+def cmd_diff(store, args):
+    t, end_tree, label = turn_trees(store, args.n, args.session)
+    s = t["start"]
+    print("Turn %d, session %s, started %s; start of turn -> %s" % (
+        args.n, s["session"][:8], fmt_time(s["time"]), label))
+    changes = store.diff_names(s["tree"], end_tree)
+    if not changes:
+        print("No file changes.")
+        return
+    for st, p in changes:
+        print("%s  %s" % (st, p))
+    if not args.stat:
+        sys.stdout.flush()
+        out = store.git("diff-tree", "-p", "-r", "--no-renames", "--no-color", "--stat",
+                        s["tree"], end_tree)
+        sys.stdout.write("\n" + out.decode("utf-8", "replace"))
+
+
+def safe_rel(p):
+    parts = p.split("/")
+    return p and not os.path.isabs(p) and ".." not in parts and parts[0] != ".git"
+
+
+def prune_empty_dirs(root, path):
+    d = os.path.dirname(path)
+    while d.startswith(root + os.sep):
+        try:
+            os.rmdir(d)
+        except OSError:
+            break
+        d = os.path.dirname(d)
+
+
+def blocking_parent(root, rel, removing=()):
+    """First leading component of rel that exists but is not a real directory
+    (a symlink or a file), unless it is about to be removed; else None."""
+    parts = rel.split("/")[:-1]
+    for i in range(1, len(parts) + 1):
+        sub = "/".join(parts[:i])
+        try:
+            st = os.lstat(os.path.join(root, sub))
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return sub
+        if not stat.S_ISDIR(st.st_mode) and sub not in removing:
+            return sub
+    return None
+
+
+def in_list(p, entries):
+    """p, or a directory above it, is in entries (directories end in "/")."""
+    if p in entries:
+        return True
+    parts = p.split("/")
+    return any("/".join(parts[:i]) + "/" in entries for i in range(1, len(parts)))
+
+
+def make_plan(store, cur_tree, cur_meta, target_tree, target_meta, target_time):
+    """[(action, path, why)], action in recreate/revert/remove/keep.
+
+    Nothing is changed or deleted unless its current content is in cur_tree (the
+    safety snapshot when executing): a path that exists but was not recorded now
+    (too large, ignored, special) is kept, and so is a path that existed at the
+    target but was not recorded then."""
+    cap = int(snap.env_num("FHC_SNAPSHOT_MAX_MB", 5) * 1024 * 1024)
+    cur_skipped = set((cur_meta or {}).get("skipped", ()))
+    tgt_skipped = set((target_meta or {}).get("skipped", ()))
+    tgt_ignored = (target_meta or {}).get("ignored")
+    tgt_ignored = set(tgt_ignored) if tgt_ignored is not None else None
+    changes = [(s, p) for s, p in store.diff_names(cur_tree, target_tree) if safe_rel(p)]
+    removing = {p for s, p in changes if s == "D"}
+    plan = []
+    cur_ignored = set((cur_meta or {}).get("ignored_tracked", ()))
+    for st, p in changes:
+        full = os.path.join(store.root, p)
+        if p in cur_ignored:
+            plan.append(("keep", p, "ignored now"))
+            continue
+        if st == "D":
+            if p in tgt_skipped:
+                plan.append(("keep", p, "too large to snapshot when the target was recorded"))
+            elif tgt_ignored is not None:
+                if in_list(p, tgt_ignored):
+                    plan.append(("keep", p, "it existed then but was ignored"))
+                else:
+                    plan.append(("remove", p, ""))
+            else:   # snapshot without metadata: fall back to the file's age
+                try:
+                    old = os.lstat(full).st_mtime < target_time - 2
+                except OSError:
+                    old = False
+                plan.append(("keep", p, "predates the snapshot") if old else ("remove", p, ""))
+            continue
+        blocker = blocking_parent(store.root, p, removing)
+        if blocker:
+            plan.append(("keep", p, "%s is a symlink or file and was not recorded" % blocker))
+            continue
+        parts = p.split("/")
+        parent_removed = any("/".join(parts[:i]) in removing for i in range(1, len(parts)))
+        if st == "A" and not parent_removed and os.path.lexists(full):
+            try:
+                lst = os.lstat(full)
+            except OSError:
+                lst = None
+            if p in cur_skipped or (lst and stat.S_ISREG(lst.st_mode) and lst.st_size > cap):
+                why = "too large to snapshot"
+            elif lst and stat.S_ISDIR(lst.st_mode):
+                why = "a directory is in the way"
+            else:
+                why = "not recorded now (e.g. ignored), so it could not be undone"
+            plan.append(("keep", p, why))
+            continue
+        plan.append(({"A": "recreate", "M": "revert"}.get(st, "revert"), p, ""))
+    return plan
+
+
+def write_blobs(store, items, meta):
+    """items: [(relpath, mode, sha)] -> writes files; returns error list."""
+    errs = []
+    um = os.umask(0)
+    os.umask(um)
+    meta = meta or {}
+    defaults = {k: int(v) for k, v in (meta.get("mode_default") or
+                                       {"100644": 0o644, "100755": 0o755}).items()}
+    exact = meta.get("modes") or {}
+    proc = subprocess.Popen(["git", "--git-dir", store.gitdir, "cat-file", "--batch"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            env=snap.clean_env())
+    for rel, mode, sha in items:
+        try:
+            proc.stdin.write((sha + "\n").encode())
+            proc.stdin.flush()
+            hdr = proc.stdout.readline().split()
+            size = int(hdr[2])
+            data = proc.stdout.read(size)
+            proc.stdout.read(1)
+            dest = os.path.join(store.root, rel)
+            blocker = blocking_parent(store.root, rel)
+            if blocker:
+                errs.append("%s: %s is a symlink or file, skipped" % (rel, blocker))
+                continue
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            if os.path.isdir(dest) and not os.path.islink(dest):
+                errs.append("%s: a directory is in the way, skipped" % rel)
+                continue
+            tmp = os.path.join(os.path.dirname(dest), ".fhc-undo-%d.tmp" % os.getpid())
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            if mode == "120000":
+                os.symlink(data.decode("utf-8", "surrogateescape"), tmp)
+            else:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                perm = exact.get(rel, defaults.get(mode, 0o755 if mode == "100755" else 0o644))
+                os.chmod(tmp, int(perm))
+            os.replace(tmp, dest)
+        except Exception as e:
+            errs.append("%s: %s" % (rel, e))
+    proc.stdin.close()
+    proc.wait()
+    return errs
+
+
+def print_plan(plan):
+    for action, p, why in plan:
+        if action == "keep":
+            print("  kept %s (%s)" % (p, why))
+        else:
+            print("  %-8s %s" % (action, p))
+
+
+def cmd_restore(store, args):
+    note = disabled_notice(store)
+    if note:
+        print("warning: " + note.replace("\n", " "), file=sys.stderr)
+    if args.to:
+        snaps = store.snapshots()
+        refs = {s["ref"]: s for s in snaps}
+        ref = args.to if args.to.startswith("refs/") else "refs/snap/" + args.to
+        if ref not in refs:
+            sys.exit("fhc-undo: no such snapshot %s" % args.to)
+        target, desc = refs[ref]["tree"], "snapshot %s" % ref
+        target_commit, target_time = refs[ref]["commit"], refs[ref]["time"]
+        target_session = None
+    else:
+        t, target_session, explicit, snaps = get_turn(store, args.n, args.session)
+        target, target_commit = t["start"]["tree"], t["start"]["commit"]
+        target_time = t["start"]["time"]
+        desc = "the start of turn %d of session %s (%s)" % (args.n, target_session,
+                                                           fmt_time(t["start"]["time"]))
+        pos = [i for i, s in enumerate(snaps) if s["ref"] == t["start"]["ref"]][0]
+        others = sorted({s["session"] for s in snaps[pos + 1:]
+                         if s["kind"] in ("start", "end") and s["session"] != target_session})
+        if others and not explicit:
+            sys.exit("fhc-undo: since turn %d of session %s started, session(s) %s also recorded "
+                     "turns here; restoring would revert their edits too, and turn numbers are "
+                     "per session. See `fhc-undo list`, then pass --session ID to choose."
+                     % (args.n, target_session, ", ".join(others)))
+        if others:
+            print("note: this also reverts edits made since then by session(s) %s"
+                  % ", ".join(others))
+    target_meta = store.meta(target_commit)
+    cur_tree, cur_meta = store.current_tree()
+    plan = make_plan(store, cur_tree, cur_meta, target, target_meta, target_time)
+    if not any(a != "keep" for a, _, _ in plan):
+        print("Working tree already matches %s. Nothing to do." % desc)
+        print_plan(plan)
+        return
+    print("Restoring %s:" % desc)
+    print_plan(plan)
+    if args.dry_run:
+        return
+    if not args.yes:
+        if not sys.stdin.isatty():
+            sys.exit("fhc-undo: not a terminal; pass --yes to confirm")
+        if input("Proceed? [y/N] ").strip().lower() not in ("y", "yes"):
+            sys.exit("aborted")
+    with store.lock():
+        safety_tree, safety_sha, safety_meta = store.snapshot("fhc-undo", "restore")
+        safety_id = [x for x in store.snapshots() if x["commit"] == safety_sha][0]["ref"].split("/")[-1]
+        # re-plan against the safety snapshot: only what it holds may be changed
+        plan = make_plan(store, safety_tree, safety_meta, target, target_meta, target_time)
+        errs = []
+        removed = 0
+        print("Executing against safety snapshot %s:" % safety_id)
+        print_plan(plan)
+        for action, p, why in plan:
+            if action != "remove":
+                continue
+            dest = os.path.join(store.root, p)
+            try:
+                os.unlink(dest)
+                removed += 1
+                prune_empty_dirs(store.root, dest)
+            except FileNotFoundError:
+                pass
+            except OSError as e:
+                errs.append("%s: %s" % (p, e))
+        wanted = {p for a, p, _ in plan if a in ("recreate", "revert")}
+        if wanted:
+            ls = store.git("ls-tree", "-r", "-z", target).split(b"\0")
+            items = []
+            for ent in ls:
+                if not ent:
+                    continue
+                meta, path = ent.split(b"\t", 1)
+                mode, typ, sha = meta.decode().split()
+                path = os.fsdecode(path)
+                if path in wanted and typ == "blob":
+                    items.append((path, mode, sha))
+            errs += write_blobs(store, items, target_meta)
+    print("Restored %d file(s), removed %d. Safety snapshot %s recorded; undo this restore with: "
+          "fhc-undo restore --to %s" % (len(wanted) - sum(1 for e in errs if ":" in e), removed,
+                                        safety_id, safety_id))
+    for e in errs:
+        print("warning: " + e, file=sys.stderr)
+    if errs:
+        sys.exit(1)
+
+
+def cmd_enable(store, args):
+    was = store.disabled()
+    store.enable()
+    if was:
+        print("Snapshots turned back on for %s; the next prompt retries (files hashed so far "
+              "are kept, so it resumes where it stopped)." % store.root)
+    else:
+        print("Snapshots are already on for %s." % store.root)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="fhc-undo", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--project", help="project directory (default: git root of cwd)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list"); p.add_argument("-n", type=int, default=20)
+    p = sub.add_parser("diff"); p.add_argument("n", nargs="?", type=int, default=1)
+    p.add_argument("--stat", action="store_true", help="file list only, no patch")
+    p.add_argument("--session", help="session id or prefix (default: most recent session)")
+    p = sub.add_parser("restore"); p.add_argument("n", nargs="?", type=int, default=1)
+    p.add_argument("--session", help="session id or prefix (default: most recent session)")
+    p.add_argument("--yes", "-y", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--to", help="restore to this snapshot id (from list) instead of a turn")
+    sub.add_parser("enable", help="turn snapshots back on after repeated timeouts")
+    args = ap.parse_args()
+    store = find_store(args.project)
+    {"list": cmd_list, "diff": cmd_diff, "restore": cmd_restore,
+     "enable": cmd_enable}[args.cmd](store, args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        pass

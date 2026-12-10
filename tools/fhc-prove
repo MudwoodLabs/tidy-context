@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""fhc-prove: evidence a human can see that a fix or feature works.
+
+  fhc-prove [--repo DIR] [--base REF] [--change REF] [--spec FILE] [--out DIR]
+
+Runs the proof spec (default <repo>/.fhc/proof.json) against two throwaway git
+worktrees, BASE (default HEAD) and CHANGE (default: the working tree, including
+uncommitted and untracked files that are not ignored):
+
+  tests   targeted test on base must FAIL, on change must PASS; full suite on change must PASS
+  visual  (when "demo" is given) start "setup", wait for "url", run the Playwright demo
+          script with a shot(name) helper, record screenshots and a video; base, then change
+
+Writes <repo>/.fhc/proof/<timestamp>/index.html (self-contained, relative image
+links) and proof.json. Exit 0 only when every proof condition holds, 1 when the
+proof fails, 2 on a usage or spec error.
+
+The user's checkout, index, stash and branches are never changed: the working
+tree is captured with a temporary index file, worktrees live in a temp
+directory and are removed at the end (blob objects for untracked files are
+written to the object store, unreferenced, like `git stash create` would).
+
+Spec (JSON):
+  {"tests": {"targeted": "pytest tests/test_x.py::test_y", "full": "pytest -q",
+             "files": ["tests/test_x.py"], "timeout": 600},
+   "setup": "python3 app.py --port 8765 --seed demo", "url": "http://127.0.0.1:8765",
+   "ready_timeout": 60, "demo": ".fhc/demo.js", "demo_timeout": 90,
+   "viewport": [960, 600]}
+tests.files are copied from CHANGE into BASE before the targeted test runs on
+base, so a test the change added can fail on base for the right reason.
+The demo module exports  async ({page, shot, url, side}) => { ...; await shot('after-save'); }
+"""
+import argparse
+import datetime
+import html
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+SEED_NOTE = ("Screenshots and videos must only show seeded or fake data: never real users, "
+             "credentials, tokens or customer records.")
+LOG_HTML_MAX = 60000          # characters of each log shown in the page (tail); the full log is linked
+VIDEO_WARN_BYTES = 32 * 1024 * 1024
+NOT_RUN_CODES = (4, 5)        # pytest: usage error / no tests collected -> not a real failure
+
+DEMO_HARNESS = r"""
+const fs = require('fs'), path = require('path');
+const [demoPath, outDir, url, side, w, h, timeoutMs] = process.argv.slice(2);
+const width = parseInt(w, 10), height = parseInt(h, 10);
+const manifest = {side, url, shots: [], error: null, video: null, console: []};
+const save = () => fs.writeFileSync(path.join(outDir, 'demo.json'), JSON.stringify(manifest, null, 2));
+let browser = null, context = null, page = null;
+const used = new Set();
+async function shot(name, opts) {
+  opts = opts || {};
+  let base = String(name || 'step').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'step';
+  let n = base, i = 2;
+  while (used.has(n)) n = base + '-' + (i++);
+  used.add(n);
+  const file = n + '.png';
+  await page.screenshot({path: path.join(outDir, file), fullPage: !!opts.fullPage});
+  manifest.shots.push({name: n, label: String(name), file});
+  save();
+}
+async function main() {
+  const {chromium} = require('playwright');
+  browser = await chromium.launch();
+  context = await browser.newContext({viewport: {width, height},
+                                      recordVideo: {dir: path.join(outDir, '.video'), size: {width, height}}});
+  context.setDefaultTimeout(15000);
+  page = await context.newPage();
+  page.on('console', m => { if (manifest.console.length < 200) manifest.console.push(m.type() + ': ' + m.text()); });
+  page.on('pageerror', e => { if (manifest.console.length < 200) manifest.console.push('pageerror: ' + e.message); });
+  const mod = require(path.resolve(demoPath));
+  const fn = typeof mod === 'function' ? mod : (mod.default || mod.run || mod.demo);
+  if (typeof fn !== 'function') throw new Error('demo must export an async function ({page, shot, url, side})');
+  let timer;
+  const limit = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('demo timed out after ' + timeoutMs + ' ms')), parseInt(timeoutMs, 10)); });
+  try { await Promise.race([fn({page, context, shot, url, side}), limit]); } finally { clearTimeout(timer); }
+  if (!manifest.shots.length) await shot('final');
+}
+async function finish() {
+  try {
+    if (context) {
+      const v = page && page.video();
+      await context.close();
+      if (v) { const p = await v.path(); const dst = path.join(outDir, 'video.webm'); fs.renameSync(p, dst); manifest.video = 'video.webm'; }
+    }
+  } catch (e) { manifest.console.push('video: ' + e.message); }
+  try { fs.rmSync(path.join(outDir, '.video'), {recursive: true, force: true}); } catch (e) {}
+  try { if (browser) await browser.close(); } catch (e) {}
+  save();
+}
+process.on('SIGTERM', async () => { manifest.error = manifest.error || 'killed (timeout)'; await finish(); process.exit(1); });
+main().then(finish).then(() => process.exit(manifest.error ? 1 : 0), async e => {
+  manifest.error = (e && e.stack) ? String(e.stack).split('\n').slice(0, 6).join('\n') : String(e);
+  try { if (page && !page.isClosed()) await shot('at-error'); } catch (e2) {}
+  await finish();
+  process.exit(1);
+});
+"""
+
+
+class SpecError(Exception):
+    pass
+
+
+def log(msg):
+    print("fhc-prove: " + msg, file=sys.stderr, flush=True)
+
+
+def clean_env(extra=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(extra or {})
+    return env
+
+
+def git(repo, *args, env=None, check=True):
+    # The repository's own hooks (post-checkout etc.) never run for fhc-prove's throwaway worktrees.
+    r = subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "-C", repo, *args], capture_output=True,
+                       text=True, env=env or clean_env())
+    if check and r.returncode != 0:
+        raise SpecError("git %s failed: %s" % (" ".join(args), r.stderr.strip()))
+    return r.stdout.strip()
+
+
+# ---------------------------------------------------------------- processes
+
+def kill_group(proc, grace=5.0):
+    """SIGTERM the whole process group, then SIGKILL whatever is left."""
+    if proc is None:
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        pgid = proc.pid
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 2.0)):
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            proc.wait(timeout=wait)
+        except subprocess.TimeoutExpired:
+            continue
+        # the leader is gone; members of the group may not be
+        try:
+            os.killpg(pgid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+LIVE = []   # process groups to kill on exit or signal
+STOP_SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)   # all three stop fhc-prove the same way
+
+
+def run_logged(cmd, cwd, logpath, timeout, env):
+    """Run a shell command in its own process group; output to logpath. -> (code, secs, timed_out)."""
+    t0 = time.time()
+    with open(logpath, "w") as lf:
+        lf.write("$ %s\n(cwd: worktree)\n\n" % cmd)
+        lf.flush()
+        p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+        LIVE.append(p)
+        timed_out = False
+        try:
+            code = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            code = None
+        kill_group(p, grace=3.0)   # also reaps children a passing command left behind
+        LIVE.remove(p)
+        if timed_out:
+            lf.write("\n[fhc-prove: timed out after %ss, process group killed]\n" % timeout)
+    return code, round(time.time() - t0, 2), timed_out
+
+
+def url_up(url, timeout=2.0):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as r:
+            return r.status < 500
+    except urllib.error.HTTPError as e:
+        return e.code < 500
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- worktrees
+
+class Worktrees:
+    def __init__(self, repo):
+        self.repo = repo
+        self.tmp = tempfile.mkdtemp(prefix="fhc-prove-")
+        self.paths = []
+
+    def snapshot_working_tree(self):
+        """Commit object for the working tree (tracked + untracked, not ignored), via a temp index."""
+        idx = os.path.join(self.tmp, "index")
+        env = clean_env({"GIT_INDEX_FILE": idx})
+        git(self.repo, "read-tree", "HEAD", env=env)
+        git(self.repo, "add", "-A", env=env)
+        # earlier proofs are output, not part of the change
+        git(self.repo, "rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ".fhc/proof", env=env)
+        tree = git(self.repo, "write-tree", env=env)
+        env.update({"GIT_AUTHOR_NAME": "fhc-prove", "GIT_AUTHOR_EMAIL": "fhc-prove@localhost",
+                    "GIT_COMMITTER_NAME": "fhc-prove", "GIT_COMMITTER_EMAIL": "fhc-prove@localhost"})
+        r = subprocess.run(["git", "-C", self.repo, "commit-tree", tree, "-p", "HEAD", "-m", "fhc-prove working tree"],
+                           capture_output=True, text=True, env=env)
+        if r.returncode != 0:
+            raise SpecError("git commit-tree failed: " + r.stderr.strip())
+        return r.stdout.strip()
+
+    def add(self, name, commit):
+        path = os.path.join(self.tmp, name)
+        git(self.repo, "worktree", "add", "--detach", "--quiet", path, commit)
+        self.paths.append(path)
+        return path
+
+    def cleanup(self):
+        for p in self.paths:
+            git(self.repo, "worktree", "remove", "--force", p, check=False)
+        git(self.repo, "worktree", "prune", check=False)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- stages
+
+def run_tests(spec, wt, out, env):
+    t = spec.get("tests") or {}
+    timeout = float(t.get("timeout", 600))
+    res = {"targeted": t.get("targeted"), "full": t.get("full"), "runs": {}}
+    os.makedirs(os.path.join(out, "logs"), exist_ok=True)
+
+    for rel in t.get("files") or []:
+        src = os.path.join(wt["change"], rel)
+        if not os.path.realpath(src).startswith(os.path.realpath(wt["change"]) + os.sep) or not os.path.isfile(src):
+            raise SpecError("tests.files entry not found in change: %s" % rel)
+        dst = os.path.join(wt["base"], rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(src, dst)
+
+    plan = [("base", "targeted"), ("change", "targeted")]
+    if t.get("full"):
+        plan.append(("change", "full"))
+    for side, kind in plan:
+        name = "%s-%s" % (side, kind)
+        log("tests: %s on %s ..." % (kind, side))
+        code, secs, to = run_logged(t[kind], wt[side], os.path.join(out, "logs", name + ".log"), timeout,
+                                    dict(env, FHC_PROVE_SIDE=side))
+        res["runs"][name] = {"exit": code, "seconds": secs, "timed_out": to, "log": "logs/%s.log" % name}
+        log("tests: %s on %s -> %s (%.1fs)" % (kind, side, "timeout" if to else "exit %s" % code, secs))
+    return res
+
+
+def run_visual(spec, side, wt_path, out, demo_abs, env, harness):
+    d = os.path.join(out, side)
+    os.makedirs(d, exist_ok=True)
+    url = spec["url"]
+    res = {"ready": False, "demo_exit": None, "shots": [], "video": None, "error": None,
+           "app_log": "%s/app.log" % side, "demo_log": "%s/demo.log" % side, "console": []}
+    if url_up(url, 1.0):
+        res["error"] = "something is already answering at %s before setup ran; refusing to screenshot it" % url
+        return res
+    side_env = dict(env, FHC_PROVE_SIDE=side, FHC_PROVE_URL=url)
+    app_log = open(os.path.join(d, "app.log"), "w")
+    app_log.write("$ %s\n\n" % spec["setup"])
+    app_log.flush()
+    app = subprocess.Popen(spec["setup"], shell=True, cwd=wt_path, stdout=app_log, stderr=subprocess.STDOUT,
+                           stdin=subprocess.DEVNULL, env=side_env, start_new_session=True)
+    LIVE.append(app)
+    try:
+        ready_timeout = float(spec.get("ready_timeout", 60))
+        deadline = time.time() + ready_timeout
+        log("visual: %s: waiting for %s (up to %ss)" % (side, url, ready_timeout))
+        exited_at = None
+        while time.time() < deadline:
+            if url_up(url):
+                res["ready"] = True
+                break
+            if app.poll() is not None:
+                # setup exited without serving: it may have started the app in the background, so
+                # keep polling a little longer, but not for the whole ready_timeout
+                exited_at = exited_at or time.time()
+                if time.time() - exited_at > 5:
+                    break
+            time.sleep(0.3)
+        if not res["ready"]:
+            res["error"] = "app never answered at %s within %ss (setup %s)" % (
+                url, ready_timeout, "exited %s" % app.poll() if app.poll() is not None else "still running")
+            return res
+
+        vw, vh = (spec.get("viewport") or [960, 600])[:2]
+        demo_timeout = float(spec.get("demo_timeout", 90))
+        log("visual: %s: running demo" % side)
+        code, secs, to = run_logged(
+            "node %s %s %s %s %s %d %d %d" % tuple(list(map(shq, [harness, demo_abs, d, url, side])) + [int(vw), int(vh), int(demo_timeout * 1000)]),
+            wt_path, os.path.join(d, "demo.log"), demo_timeout + 30, side_env)
+        res["demo_exit"] = code
+        res["seconds"] = secs
+        man = {}
+        try:
+            with open(os.path.join(d, "demo.json")) as f:
+                man = json.load(f)
+        except (OSError, ValueError):
+            pass
+        res["shots"] = [dict(s, file="%s/%s" % (side, s["file"])) for s in man.get("shots", [])]
+        res["console"] = man.get("console", [])
+        if man.get("video"):
+            res["video"] = "%s/%s" % (side, man["video"])
+            res["video_bytes"] = os.path.getsize(os.path.join(d, man["video"]))
+        if code != 0:
+            res["error"] = man.get("error") or ("demo timed out" if to else "demo exited %s" % code)
+        log("visual: %s: demo %s, %d screenshots" % (side, "ok" if code == 0 else "FAILED", len(res["shots"])))
+        return res
+    finally:
+        kill_group(app)
+        LIVE.remove(app)
+        app_log.close()
+        for _ in range(50):          # make sure the port is free before the other side starts
+            if not url_up(url, 0.5):
+                break
+            time.sleep(0.2)
+
+
+def shq(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+# ---------------------------------------------------------------- verdict
+
+def judge(tests, visual):
+    checks = []
+    r = tests["runs"]
+    b = r.get("base-targeted", {})
+    if b.get("timed_out"):
+        ok, why = False, "timed out on base (inconclusive)"
+    elif b.get("exit") in NOT_RUN_CODES:
+        ok, why = False, "exit %s on base: the test did not run (not found / nothing collected); list it in tests.files" % b["exit"]
+    elif b.get("exit") == 0:
+        ok, why = False, "PASSED on base: the test does not show the problem"
+    else:
+        ok, why = True, "failed on base (exit %s)" % b.get("exit")
+    checks.append({"name": "targeted test fails before the change", "ok": ok, "detail": why})
+    c = r.get("change-targeted", {})
+    checks.append({"name": "targeted test passes after the change", "ok": c.get("exit") == 0,
+                   "detail": "timed out" if c.get("timed_out") else "exit %s on change" % c.get("exit")})
+    if "change-full" in r:
+        f = r["change-full"]
+        checks.append({"name": "full test suite passes after the change", "ok": f.get("exit") == 0,
+                       "detail": "timed out" if f.get("timed_out") else "exit %s" % f.get("exit")})
+    if visual is not None:
+        for side in ("base", "change"):
+            v = visual[side]
+            ok = v["ready"] and v["demo_exit"] == 0 and bool(v["shots"])
+            checks.append({"name": "demo ran on %s" % side, "ok": ok,
+                           "detail": v.get("error") or "%d screenshots" % len(v["shots"])})
+    return checks
+
+
+MISSING_TEST_HINTS = ("No module named", "ModuleNotFoundError", "file or directory not found", "no tests ran",
+                      "Cannot find module", "No tests found", "has no attribute")
+
+
+def visual_notes(out, tests, visual):
+    notes = []
+    b = tests["runs"].get("base-targeted", {})
+    if b.get("exit") not in (0, None) and not tests.get("files"):
+        text = read_tail(os.path.join(out, b["log"]))
+        hit = [h for h in MISSING_TEST_HINTS if h in text]
+        if hit:
+            notes.append("the base failure mentions %r: it may fail because the test is missing on base, not "
+                         "because of the bug; list the test file in tests.files and check the log" % hit[0])
+    if visual is None:
+        return notes
+    base = {s["name"]: s["file"] for s in visual["base"]["shots"]}
+    same = []
+    for s in visual["change"]["shots"]:
+        bf = base.get(s["name"])
+        if bf and open(os.path.join(out, bf), "rb").read() == open(os.path.join(out, s["file"]), "rb").read():
+            same.append(s["name"])
+    if same:
+        notes.append("identical on base and change: " + ", ".join(same))
+    for side in ("base", "change"):
+        vb = visual[side].get("video_bytes") or 0
+        if vb > VIDEO_WARN_BYTES:
+            notes.append("%s video is %.1f MiB (over 32 MiB)" % (side, vb / 1048576))
+    return notes
+
+
+# ---------------------------------------------------------------- report
+
+CSS = """
+body{font:14px/1.45 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;margin:0;color:#1d2125;background:#f6f7f9}
+main{max-width:1280px;margin:0 auto;padding:24px}
+h1{font-size:22px;margin:0 0 4px} h2{font-size:17px;margin:28px 0 10px;border-bottom:1px solid #d8dce1;padding-bottom:4px}
+.meta{color:#5b6570;font-size:13px} code{font:12.5px ui-monospace,Menlo,Consolas,monospace;background:#eceff3;padding:1px 4px;border-radius:3px}
+.verdict{margin:16px 0;padding:14px 18px;border-radius:8px;font-size:18px;font-weight:600;color:#fff}
+.verdict.pass{background:#1a7f37} .verdict.fail{background:#c62828}
+ul.checks{list-style:none;padding:0;margin:0} ul.checks li{padding:5px 0;border-bottom:1px solid #e7eaee}
+.ok,.bad{display:inline-block;min-width:44px;text-align:center;font-size:12px;font-weight:700;border-radius:4px;padding:1px 6px;margin-right:8px;color:#fff}
+.ok{background:#1a7f37} .bad{background:#c62828} .muted{color:#5b6570}
+table{border-collapse:collapse;width:100%;background:#fff} td,th{border:1px solid #d8dce1;padding:6px 8px;text-align:left;vertical-align:top}
+th{background:#eef1f4;font-weight:600}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin:8px 0 22px}
+.pair figure{margin:0;background:#fff;border:1px solid #d8dce1;border-radius:6px;padding:8px}
+.pair figcaption{font-size:12px;font-weight:600;color:#5b6570;margin-bottom:6px;text-transform:uppercase;letter-spacing:.04em}
+.pair img,.pair video{width:100%;display:block;border:1px solid #e1e4e8}
+.step{font-weight:600;margin-top:10px} .missing{padding:30px;text-align:center;color:#8a939c;border:1px dashed #c4cad1}
+details{background:#fff;border:1px solid #d8dce1;border-radius:6px;margin:6px 0;padding:6px 10px}
+summary{cursor:pointer;font-weight:600} pre{white-space:pre-wrap;word-break:break-word;font:12px ui-monospace,Menlo,Consolas,monospace;max-height:480px;overflow:auto}
+.err{color:#c62828;white-space:pre-wrap;font:12px ui-monospace,Menlo,monospace}
+footer{margin-top:36px;padding:14px;border-top:1px solid #d8dce1;color:#5b6570;font-size:13px}
+"""
+
+
+def e(s):
+    return html.escape(str(s), quote=True)
+
+
+def read_tail(path):
+    try:
+        with open(path, errors="replace") as f:
+            s = f.read()
+    except OSError:
+        return "(no log)"
+    if len(s) > LOG_HTML_MAX:
+        s = "[... %d earlier characters omitted; open the full log ...]\n" % (len(s) - LOG_HTML_MAX) + s[-LOG_HTML_MAX:]
+    return s
+
+
+def log_block(out, rel, title):
+    return ('<details><summary>%s <span class="muted">(<a href="%s">%s</a>)</span></summary><pre>%s</pre></details>'
+            % (e(title), e(rel), e(rel), e(read_tail(os.path.join(out, rel)))))
+
+
+def render(out, summary):
+    passed = summary["verdict"] == "pass"
+    h = ['<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">',
+         '<meta name="viewport" content="width=device-width,initial-scale=1">',
+         '<title>fhc proof: %s</title><style>%s</style></head><body><main>' % ("PASS" if passed else "FAIL", CSS)]
+    h.append("<h1>fhc proof</h1>")
+    h.append('<div class="meta">repo <code>%s</code> &middot; base <code>%s</code> (%s) &middot; change <code>%s</code> (%s) &middot; %s</div>'
+             % (e(summary["repo"]), e(summary["base"]["sha"][:10]), e(summary["base"]["ref"]),
+                e(summary["change"]["sha"][:10]), e(summary["change"]["ref"]), e(summary["started"])))
+    h.append('<div class="verdict %s">%s</div>' % (
+        "pass" if passed else "fail",
+        "PROOF PASSED: every condition below holds" if passed else "PROOF FAILED: see the conditions marked FAIL"))
+    h.append('<ul class="checks">')
+    for c in summary["checks"]:
+        h.append('<li><span class="%s">%s</span>%s <span class="muted">: %s</span></li>'
+                 % ("ok" if c["ok"] else "bad", "PASS" if c["ok"] else "FAIL", e(c["name"]), e(c["detail"])))
+    h.append("</ul>")
+    for n in summary.get("notes", []):
+        h.append('<p class="muted">Note: %s</p>' % e(n))
+
+    t = summary["tests"]
+    h.append("<h2>Tests</h2><table><tr><th>run</th><th>command</th><th>result</th><th>time</th></tr>")
+    for name, r in t["runs"].items():
+        side, kind = name.split("-", 1)
+        res = "timed out" if r["timed_out"] else ("exit 0 (pass)" if r["exit"] == 0 else "exit %s (fail)" % r["exit"])
+        h.append("<tr><td>%s on <b>%s</b></td><td><code>%s</code></td><td>%s</td><td>%ss</td></tr>"
+                 % (e(kind), e(side), e(t[kind]), e(res), e(r["seconds"])))
+    h.append("</table>")
+    if t.get("files"):
+        h.append('<p class="muted">Copied from change into base before the base run: %s</p>'
+                 % ", ".join("<code>%s</code>" % e(f) for f in t["files"]))
+    for name, r in t["runs"].items():
+        h.append(log_block(out, r["log"], "log: " + name))
+
+    v = summary.get("visual")
+    if v is not None:
+        h.append("<h2>Visual demo</h2>")
+        h.append('<p class="muted">Demo <code>%s</code> against <code>%s</code>, setup <code>%s</code>.</p>'
+                 % (e(summary["spec"].get("demo")), e(summary["spec"].get("url")), e(summary["spec"].get("setup"))))
+        for side in ("base", "change"):
+            if v[side].get("error"):
+                h.append('<p><b>%s:</b> <span class="err">%s</span></p>' % (e(side), e(v[side]["error"])))
+        names = []
+        for side in ("base", "change"):
+            for s in v[side]["shots"]:
+                if s["name"] not in names:
+                    names.append(s["name"])
+        by = {side: {s["name"]: s for s in v[side]["shots"]} for side in ("base", "change")}
+        for i, n in enumerate(names, 1):
+            label = (by["change"].get(n) or by["base"].get(n))["label"]
+            h.append('<div class="step">Step %d: %s</div><div class="pair">' % (i, e(label)))
+            for side in ("base", "change"):
+                s = by[side].get(n)
+                body = ('<a href="%s"><img src="%s" alt="%s %s"></a>' % (e(s["file"]), e(s["file"]), e(side), e(n))
+                        if s else '<div class="missing">no screenshot</div>')
+                h.append("<figure><figcaption>%s</figcaption>%s</figure>" % (e(side), body))
+            h.append("</div>")
+        h.append('<div class="step">Video</div><div class="pair">')
+        for side in ("base", "change"):
+            vid = v[side].get("video")
+            shots = v[side]["shots"]
+            poster = ' poster="%s"' % e(shots[0]["file"]) if shots else ""
+            body = ('<video controls muted preload="none"%s src="%s"></video>' % (poster, e(vid))
+                    if vid else '<div class="missing">no video</div>')
+            h.append("<figure><figcaption>%s</figcaption>%s</figure>" % (e(side), body))
+        h.append("</div>")
+        for side in ("base", "change"):
+            h.append(log_block(out, v[side]["app_log"], "app log: " + side))
+            if os.path.exists(os.path.join(out, v[side]["demo_log"])):
+                h.append(log_block(out, v[side]["demo_log"], "demo log: " + side))
+            if v[side].get("console"):
+                h.append("<details><summary>browser console: %s</summary><pre>%s</pre></details>"
+                         % (e(side), e("\n".join(v[side]["console"]))))
+    else:
+        h.append('<h2>Visual demo</h2><p class="muted">Not run: the spec has no "demo".</p>')
+
+    h.append("<footer><b>Data:</b> %s<br>Generated by fhc-prove in %ss. Summary: <a href=\"proof.json\">proof.json</a>.</footer>"
+             % (e(SEED_NOTE), e(summary["seconds"])))
+    h.append("</main></body></html>")
+    with open(os.path.join(out, "index.html"), "w") as f:
+        f.write("\n".join(h))
+
+
+# ---------------------------------------------------------------- main
+
+def load_spec(path):
+    try:
+        with open(path) as f:
+            spec = json.load(f)
+    except OSError as ex:
+        raise SpecError("cannot read spec %s: %s" % (path, ex))
+    except ValueError as ex:
+        raise SpecError("spec %s is not valid JSON: %s" % (path, ex))
+    t = spec.get("tests")
+    if not isinstance(t, dict) or not t.get("targeted"):
+        raise SpecError('spec needs "tests": {"targeted": "<command>"} (and usually "full")')
+    if spec.get("demo"):
+        for k in ("setup", "url"):
+            if not spec.get(k):
+                raise SpecError('"demo" needs "%s" too' % k)
+    return spec
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="fhc-prove", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", default=".", help="repository (default: current directory's git root)")
+    ap.add_argument("--base", default="HEAD", help="ref before the change (default HEAD)")
+    ap.add_argument("--change", default=None, help="ref with the change (default: the working tree)")
+    ap.add_argument("--spec", default=None, help="proof spec (default <repo>/.fhc/proof.json)")
+    ap.add_argument("--out", default=None, help="output dir (default <repo>/.fhc/proof/<timestamp>)")
+    ap.add_argument("--no-visual", action="store_true", help="skip the demo even if the spec has one")
+    a = ap.parse_args(argv)
+
+    try:
+        repo = git(os.path.abspath(a.repo), "rev-parse", "--show-toplevel")
+    except SpecError as ex:
+        log(str(ex))
+        return 2
+    spec_path = os.path.abspath(a.spec) if a.spec else os.path.join(repo, ".fhc", "proof.json")
+    started = datetime.datetime.now()
+    out = os.path.abspath(a.out) if a.out else os.path.join(
+        repo, ".fhc", "proof", started.strftime("%Y%m%d-%H%M%S"))
+    wts = None
+
+    def on_signal(signum, frame):
+        # once: a second signal during the cleanup below must not cut it short
+        for s in STOP_SIGNALS:
+            signal.signal(s, signal.SIG_IGN)
+        raise KeyboardInterrupt
+    for s in STOP_SIGNALS:      # set explicitly: a background job may have started with SIGINT ignored
+        signal.signal(s, on_signal)
+    try:
+        spec = load_spec(spec_path)
+        demo_abs = None
+        if spec.get("demo") and not a.no_visual:
+            demo_abs = spec["demo"] if os.path.isabs(spec["demo"]) else os.path.join(repo, spec["demo"])
+            if not os.path.isfile(demo_abs):
+                raise SpecError("demo script not found: %s" % demo_abs)
+        if os.path.exists(out) and os.listdir(out):
+            raise SpecError("output directory exists and is not empty: %s" % out)
+        os.makedirs(out, exist_ok=True)
+        log("NOTE: " + SEED_NOTE)
+
+        base_sha = git(repo, "rev-parse", "--verify", a.base + "^{commit}")
+        wts = Worktrees(repo)
+        if a.change:
+            change_sha = git(repo, "rev-parse", "--verify", a.change + "^{commit}")
+            change_ref = a.change
+        else:
+            change_sha = wts.snapshot_working_tree()
+            change_ref = "working tree"
+        wt = {"base": wts.add("base", base_sha), "change": wts.add("change", change_sha)}
+        log("base %s (%s), change %s (%s), worktrees in %s" % (base_sha[:10], a.base, change_sha[:10], change_ref, wts.tmp))
+        env = clean_env({"FHC_PROVE": "1", "FHC_PROVE_OUT": out})
+
+        tests = run_tests(spec, wt, out, env)
+        tests["files"] = (spec.get("tests") or {}).get("files") or []
+        visual = None
+        if demo_abs:
+            harness = os.path.join(wts.tmp, "demo-harness.js")
+            with open(harness, "w") as f:
+                f.write(DEMO_HARNESS)
+            visual = {side: run_visual(spec, side, wt[side], out, demo_abs, env, harness) for side in ("base", "change")}
+
+        checks = judge(tests, visual)
+        verdict = "pass" if all(c["ok"] for c in checks) else "fail"
+        summary = {
+            "verdict": verdict, "checks": checks, "notes": visual_notes(out, tests, visual),
+            "repo": repo, "spec": spec, "spec_path": spec_path,
+            "base": {"ref": a.base, "sha": base_sha},
+            "change": {"ref": change_ref, "sha": change_sha},
+            "tests": tests, "visual": visual,
+            "started": started.isoformat(timespec="seconds"),
+            "seconds": round((datetime.datetime.now() - started).total_seconds(), 1),
+            "seed_note": SEED_NOTE,
+        }
+        with open(os.path.join(out, "proof.json"), "w") as f:
+            json.dump(summary, f, indent=2)
+        render(out, summary)
+        for c in checks:
+            print("%s  %s: %s" % ("PASS" if c["ok"] else "FAIL", c["name"], c["detail"]))
+        for n in summary["notes"]:
+            print("note  " + n)
+        print("%s  %s" % ("PROOF PASSED" if verdict == "pass" else "PROOF FAILED", os.path.join(out, "index.html")))
+        print("NOTE: " + SEED_NOTE)
+        return 0 if verdict == "pass" else 1
+    except SpecError as ex:
+        log(str(ex))
+        try:
+            os.rmdir(out)     # only if still empty: nothing was proved
+        except OSError:
+            pass
+        return 2
+    except KeyboardInterrupt:
+        log("interrupted")
+        return 130
+    finally:
+        for p in list(LIVE):
+            kill_group(p, grace=2.0)
+        if wts:
+            wts.cleanup()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

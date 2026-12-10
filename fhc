@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# Launch Claude Code as close to Microsoft's FreeHand harness as it can be made: FreeHand's descriptive prompt,
+# the Bash tool only, a [harness] meter line after every tool call, no automatic compaction, output over 40,000
+# chars saved to a file, and a status line. Runs on whatever Claude Code is signed in with (never --bare).
+#
+# Usage: fhc [fhc flags] [any claude flags, e.g. -p "task", -c, --resume ID, --model opus]
+#
+# fhc flags (removed before the rest goes to claude):
+#   --transcript          run the harness proxy: editable transcript.json, the proxy's meter, image blocks by path
+#                         (also FHC_TRANSCRIPT=1). Off by default: it rewrites requests sent with your sign-in.
+#   --done "CMD"          finish check: after claude exits, run CMD (bash -c, starting directory). Headless (-p):
+#                         on failure resume the same session with the output, up to --done-tries runs of CMD in
+#                         all. Interactive: run it once after you exit and print the result.
+#   --done-tries N        how many times the check may run (default 3)
+#   --delegate            sub-sessions (also FHC_DELEGATE=1): the prompt says the model can run
+#                         `fhc-sub --model haiku|sonnet|opus "task"`, a headless fhc session with no context, the
+#                         same project directory and the parent's permission flags and settings (bypass refused),
+#                         one level deep only. Its cost goes to $FHC_RUN_DIR/sub-usage.jsonl and the meter line.
+#                         Not a security boundary: allowing fhc-sub is equivalent to allowing claude, so fhc refuses
+#                         --delegate when the session's Bash is restricted (unless FHC_DELEGATE_ANYWAY=1).
+#
+# Your own --settings (file or inline JSON; as in Claude Code only the last one counts) is merged with fhc's into the
+# one --settings fhc passes: your keys win, fhc's hooks are added to yours (hooks/fhc_settings.py).
+#
+# Headless runs can also hand off: the model writes a note to $FHC_HANDOFF and ends its turn, and fhc starts a
+# new session whose only message is that note (at most FHC_MAX_HANDOFFS times, default 5).
+#
+# Environment:
+#   FHC_CLAUDE=PATH           the claude binary to run (default: claude on PATH; tools/fhc-vscode sets it)
+#   FHC_PANEL=1               set by tools/fhc-vscode: a person drives the session (no handoff, no resume loop)
+#   FHC_MCP=1                 load your MCP servers' tools (off by default: FreeHand has none; they can be tens of
+#                             thousands of tokens per request). Servers named with --mcp-config load either way.
+#   FHC_COMPACT=1             keep Claude Code's automatic compaction (FreeHand's default is off)
+#   FHC_TRANSCRIPT=1          same as --transcript
+#   FHC_NO_PROXY=1            never start the proxy (the default already starts none, unless --transcript or
+#                             FHC_USAGE_LOG asks for it)
+#   FHC_USAGE_LOG=FILE        log every API call's usage; without --transcript the proxy runs pass-through for this
+#   FHC_MAX_HANDOFFS=N        cap on handoffs in one fhc run (default 5)
+#   FHC_TRIM_BUDGET=N         with --transcript: shorten old long tool results past N chars of output (default off)
+#   FHC_TRIM_NUDGE_TOKENS=N   with --transcript: past N tokens of context, the meter line asks the model to trim
+#                             (default 150000; 0 off). FHC_TRIM_* must be whole numbers, else exit 2.
+#   FHC_SNAPSHOT=1            per-turn undo snapshots (off by default; fhc-undo restore is experimental, see
+#                             docs/undo-and-history.md)
+#   FHC_OUTPUT_MAX_CHARS=40000  cap on one Bash call's output (FreeHand's tool_output_max_chars default)
+#   FHC_DELEGATE=1            same as --delegate
+#   FHC_SUB_TIMEOUT=900       with --delegate: seconds before fhc-sub stops a sub-session
+#   FHC_DELEGATE_ANYWAY=1     with --delegate: start even though the session's Bash is restricted
+# Per-run files (session ids, check and handoff logs, transcript.json, proxy.log) are in ~/.cache/fhc/runs/.
+set -euo pipefail
+HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+START_DIR="$(pwd)"
+
+STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/fhc"
+RUN_DIR="$STATE_DIR/runs/$(date +%Y%m%d-%H%M%S)-$$"
+# The run directory holds the transcript, the proxy log and the session ids: owner only. (No umask for the whole
+# script: claude and the model's commands inherit it, and files they create in your project keep normal modes.)
+mkdir -p "$STATE_DIR/runs"
+mkdir -p -m 700 "$RUN_DIR"
+
+# fhc's own flags out, everything else kept in order (hooks/fhc_args.py; NUL-separated fields).
+python3 "$HERE/hooks/fhc_args.py" "$@" > "$RUN_DIR/args" || exit 2
+F=()
+while IFS= read -r -d '' x; do F+=("$x"); done < "$RUN_DIR/args"
+WANT_TRANSCRIPT="${F[0]}"; DONE_CMD="${F[1]}"; DONE_TRIES="${F[2]}"; HEADLESS="${F[3]}"; RESUMING="${F[4]}"
+# The VS Code panel (tools/fhc-vscode) runs claude in print/stream mode, but a person is driving: no handoff,
+# no finish-check resume loop.
+if [ "${FHC_PANEL:-0}" = "1" ]; then HEADLESS=0; fi
+USER_SID="${F[5]}"; DELEGATE="${F[6]}"; INHERIT_JSON="${F[7]}"; USER_SETTINGS_JSON="${F[8]}"; DASHDASH="${F[9]}"
+i=10; n="${F[$i]}"; PASS=("${F[@]:$((i + 1)):$n}"); i=$((i + 1 + n))
+n="${F[$i]}"; BASE=("${F[@]:$((i + 1)):$n}")
+
+whole_number() {   # whole_number NAME VALUE: exit 2 unless VALUE is digits only
+  case "$2" in
+    ''|*[!0-9]*) echo "fhc: $1 must be a whole number, not '$2'" >&2; exit 2 ;;
+  esac
+  if [ "${#2}" -gt 9 ]; then echo "fhc: $1 is too large: $2" >&2; exit 2; fi
+}
+MAX_HANDOFFS="${FHC_MAX_HANDOFFS:-5}"
+whole_number FHC_MAX_HANDOFFS "$MAX_HANDOFFS"
+MAX_HANDOFFS="$((10#$MAX_HANDOFFS))"
+OUTPUT_MAX="${FHC_OUTPUT_MAX_CHARS:-40000}"
+whole_number FHC_OUTPUT_MAX_CHARS "$OUTPUT_MAX"
+OUTPUT_MAX="$((10#$OUTPUT_MAX))"
+if [ "$OUTPUT_MAX" -lt 1 ]; then echo "fhc: FHC_OUTPUT_MAX_CHARS must be at least 1" >&2; exit 2; fi
+for name in FHC_TRIM_NUDGE_TOKENS FHC_TRIM_BUDGET FHC_TRIM_KEEP FHC_TRIM_MIN_CHARS; do   # read by the proxy
+  if [ -n "${!name:-}" ]; then whole_number "$name" "${!name}"; fi
+done
+
+# fhc started inside an fhc --transcript session inherits ANTHROPIC_BASE_URL pointing at the outer session's
+# proxy, which would take this session's requests for its own conversation. Go to the outer proxy's upstream
+# instead (FHC_PROXY_URL / FHC_PROXY_UPSTREAM are exported below; "-" = no base URL).
+if [ -n "${FHC_PROXY_URL:-}" ] && [ "${ANTHROPIC_BASE_URL:-}" = "$FHC_PROXY_URL" ]; then
+  if [ "${FHC_PROXY_UPSTREAM:--}" = "-" ]; then unset ANTHROPIC_BASE_URL; else export ANTHROPIC_BASE_URL="$FHC_PROXY_UPSTREAM"; fi
+fi
+unset FHC_PROXY_URL FHC_PROXY_UPSTREAM
+
+export FHC_RUN_DIR="$RUN_DIR"   # fhc-sub writes sub-usage.jsonl here; the meter reads it
+
+# --delegate: one level only. A sub-session (FHC_DELEGATE_DEPTH >= 1, set by fhc-sub) never gets it.
+if [ "$DELEGATE" = "1" ] && [ "${FHC_DELEGATE_DEPTH:-0}" -ge 1 ] 2>/dev/null; then
+  echo "fhc: --delegate ignored in a sub-session (FHC_DELEGATE_DEPTH=$FHC_DELEGATE_DEPTH)" >&2
+  DELEGATE=0
+fi
+# The API endpoint before fhc's own proxy (if any) starts: a sub-session goes there directly, not through this
+# session's proxy (whose transcript mode would take it for the main conversation). Under bench/run.sh this is the
+# bench's usage proxy, so sub-sessions are counted.
+ORIG_BASE_URL="${ANTHROPIC_BASE_URL:-}"
+
+new_uuid() { python3 -c 'import uuid; print(uuid.uuid4())'; }
+
+# The harness proxy (hooks/harness_proxy.py), only when asked for: --transcript (editable transcript, meter,
+# image blocks) or FHC_USAGE_LOG (pass-through, usage logging only).
+PROXY_MODE=""
+if [ "$WANT_TRANSCRIPT" = "1" ]; then PROXY_MODE="transcript"
+elif [ -n "${FHC_USAGE_LOG:-}" ]; then PROXY_MODE="usage"; fi
+if [ "${FHC_NO_PROXY:-0}" = "1" ] && [ -n "$PROXY_MODE" ]; then
+  echo "fhc: FHC_NO_PROXY=1: not starting the proxy (no transcript editing, no usage log)" >&2
+  PROXY_MODE=""
+fi
+TRANSCRIPT="$RUN_DIR/transcript.json"
+PROXY_PID=""
+SETTINGS=""
+trap 'if [ -n "$SETTINGS" ]; then rm -f "$SETTINGS"; fi; if [ -n "$PROXY_PID" ]; then kill "$PROXY_PID" 2>/dev/null || true; fi' EXIT
+if [ -n "$PROXY_MODE" ]; then
+  PORT_FILE="$RUN_DIR/port"
+  PASSTHROUGH=0; if [ "$PROXY_MODE" = "usage" ]; then PASSTHROUGH=1; fi
+  # A random token per run, required as the first path segment of every request: other local users and processes
+  # that do not have this session's environment cannot use the proxy (Claude Code keeps the base URL's path).
+  PROXY_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+  (
+    umask 077
+    FHC_UPSTREAM="${ANTHROPIC_BASE_URL:-https://api.anthropic.com}" \
+    FHC_TRANSCRIPT="$TRANSCRIPT" \
+    FHC_STATE_DIR="$STATE_DIR" \
+    FHC_PROXY_LOG="$RUN_DIR/proxy.log" \
+    FHC_PASSTHROUGH="$PASSTHROUGH" \
+    FHC_PROXY_TOKEN="$PROXY_TOKEN" \
+      exec python3 "$HERE/hooks/harness_proxy.py" "$PORT_FILE"
+  ) &
+  PROXY_PID=$!
+  for _ in $(seq 1 50); do [ -s "$PORT_FILE" ] && break; sleep 0.1; done
+  if [ -s "$PORT_FILE" ]; then
+    export ANTHROPIC_BASE_URL="http://127.0.0.1:$(cat "$PORT_FILE")/fhc-$PROXY_TOKEN"
+    if [ "$PROXY_MODE" = "transcript" ]; then
+      export FHC_PROXY_URL="$ANTHROPIC_BASE_URL" FHC_PROXY_UPSTREAM="${ORIG_BASE_URL:--}"
+    fi
+    export NO_PROXY="127.0.0.1,localhost${NO_PROXY:+,$NO_PROXY}" no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
+  else
+    echo "fhc: harness proxy did not start; running without it (hook meter, no transcript)" >&2
+    kill "$PROXY_PID" 2>/dev/null || true; PROXY_PID=""; PROXY_MODE=""
+  fi
+fi
+PROXY_METER=0; if [ "$PROXY_MODE" = "transcript" ]; then PROXY_METER=1; fi
+
+# One settings file: the user's --settings merged with fhc's own (hooks/fhc_settings.py). With --delegate it also
+# checks that this session may run any Bash command (else exit 2) and writes, mode 0400, the run's delegate file
+# (permission flags, directory, upstream, depth) that fhc-sub reads, and user-settings.json for the sub.
+SETTINGS="$(mktemp "${TMPDIR:-/tmp}/fhc-settings.XXXXXX.json")"
+SID_FILE="$RUN_DIR/session_id"
+UPSTREAM=""
+if [ -n "$PROXY_PID" ]; then UPSTREAM="${ORIG_BASE_URL:--}"; fi   # "-" = no base URL
+SET_ARGS=(--here "$HERE" --out "$SETTINGS" --output-max "$OUTPUT_MAX" --sid-file "$SID_FILE"
+          --proxy-meter "$PROXY_METER" --start-dir "$START_DIR" --user-settings "$USER_SETTINGS_JSON")
+if [ "$DELEGATE" = "1" ]; then
+  SET_ARGS+=(--delegate --inherit "$INHERIT_JSON" --run-dir "$RUN_DIR" --upstream "$UPSTREAM")
+fi
+python3 "$HERE/hooks/fhc_settings.py" "${SET_ARGS[@]}" > "$RUN_DIR/settings-out" || exit 2
+G=()
+while IFS= read -r -d '' x; do G+=("$x"); done < "$RUN_DIR/settings-out"
+rm -f "$RUN_DIR/settings-out"
+OUTPUT_MAX="${G[0]}"
+
+# What fhc-sub (tools/fhc-sub) needs, exported only with --delegate: the delegate file's path and its token (the
+# permission flags themselves are only in the file). Otherwise cleared, so a session started inside a sub-session
+# cannot pick up its parent's.
+unset FHC_DELEGATE_FILE FHC_DELEGATE_TOKEN FHC_DELEGATE_PERMISSIONS FHC_DELEGATE_DIR FHC_DELEGATE_UPSTREAM
+if [ "$DELEGATE" = "1" ]; then
+  export FHC_DELEGATE_DEPTH="${FHC_DELEGATE_DEPTH:-0}"
+  export FHC_DELEGATE_FILE="${G[1]}" FHC_DELEGATE_TOKEN="${G[2]}"
+  export PATH="$HERE/tools:$PATH"
+fi
+
+# Handoff: headless only (an interactive session has a person to start over with /clear).
+HANDOFF_FILE="$RUN_DIR/handoff.md"
+PROMPT_ARGS=("$HERE/prompt.md")
+if [ "$PROXY_METER" = "1" ]; then PROMPT_ARGS+=("$TRANSCRIPT"); fi
+if [ "$DELEGATE" = "1" ]; then PROMPT_ARGS+=(--delegate); fi
+if [ "$HEADLESS" = "1" ]; then
+  export FHC_HANDOFF="$HANDOFF_FILE"
+  PROMPT_ARGS+=(--handoff)
+fi
+if [ -n "$DONE_CMD" ]; then
+  PROMPT_ARGS+=(--done "$DONE_CMD")
+  if [ "$HEADLESS" = "1" ]; then PROMPT_ARGS+=(--headless); fi
+fi
+PROMPT="$(python3 "$HERE/hooks/build_prompt.py" "${PROMPT_ARGS[@]}")"
+
+# Long Bash output: Claude Code's own limit (the full output is saved to a file; the model gets its path and a
+# preview), set to FreeHand's tool_output_max_chars default (or your settings' bashOutputMaxChars). Commands are
+# not rewritten, so Claude Code's permission checks see them exactly as the model wrote them.
+export BASH_MAX_OUTPUT_LENGTH="$OUTPUT_MAX"   # for Claude Code versions without the bashOutputMaxChars setting
+
+# FreeHand's default: no automatic compaction; the model manages its context. FHC_COMPACT=1 keeps Claude Code's.
+if [ "${FHC_COMPACT:-0}" != "1" ]; then export DISABLE_AUTO_COMPACT=1; fi
+
+# FreeHand has no MCP tools. Claude Code's --tools does not remove MCP servers' tools (on one machine: 181 tools,
+# about 70K tokens re-sent on every request), so fhc loads none unless FHC_MCP=1. Servers you name with
+# --mcp-config still load. Some servers are not MCP config entries and survive --strict-mcp-config (Claude in
+# Chrome, the VS Code panel's claude-vscode, plugin servers such as easel; about 11K tokens by /context;
+# the panel passes --no-chrome and Chrome's tools still loaded). A --disallowedTools rule takes a server's tools out
+# of the request (measured 2026-12-09 with a test server: 7,640 -> 1,138 input tokens, for both mcp__big and
+# mcp__*), so with no --mcp-config fhc denies all MCP tools; with --mcp-config only Chrome's. --chrome keeps Chrome.
+MCP_ARGS=(--strict-mcp-config --no-chrome --disallowedTools "mcp__*")
+for a in "$@"; do
+  case "$a" in --mcp-config|--mcp-config=*) MCP_ARGS=(--strict-mcp-config --no-chrome --disallowedTools mcp__claude-in-chrome);; esac
+done
+for a in "$@"; do
+  if [ "$a" = "--chrome" ]; then MCP_ARGS=(--strict-mcp-config); fi
+done
+for a in "$@"; do   # the panel passes --no-chrome itself; do not pass it twice
+  if [ "$a" = "--no-chrome" ] && [ "${MCP_ARGS[1]:-}" = "--no-chrome" ]; then MCP_ARGS=("${MCP_ARGS[0]}" "${MCP_ARGS[@]:2}"); fi
+done
+if [ "${FHC_MCP:-0}" = "1" ]; then MCP_ARGS=(); fi
+
+run_claude() {   # run_claude ARGS... ; sets RC
+  set +e
+  "${FHC_CLAUDE:-claude}" --system-prompt "$PROMPT" --tools "Bash" ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} --settings "$SETTINGS" "$@"
+  RC=$?
+  set -e
+}
+now() { date +%Y-%m-%dT%H:%M:%S%z; }
+
+# First session: fhc picks its id unless the user resumes or names one; the SessionStart hook records the id
+# Claude Code actually uses either way (for -c, -r and --fork-session that is the only source).
+FIRST=(${PASS[@]+"${PASS[@]}"})
+SID="$USER_SID"
+if [ "$RESUMING" != "1" ] && [ -z "$USER_SID" ]; then
+  SID="$(new_uuid)"
+  if [ "$DASHDASH" -ge 0 ]; then   # fhc's flag before "--": after it everything is prompt text
+    FIRST=("${PASS[@]:0:$DASHDASH}" --session-id "$SID" "${PASS[@]:$DASHDASH}")
+  else
+    FIRST+=(--session-id "$SID")
+  fi
+fi
+current_sid() { if [ -s "$SID_FILE" ]; then cat "$SID_FILE"; else printf '%s' "$SID"; fi; }
+rm -f "$SID_FILE"
+# The VS Code panel stops the process it started; with nothing to do afterwards (no proxy), become claude so that
+# stop reaches it directly. The temp settings file stays behind in $TMPDIR (a few KB).
+if [ "${FHC_PANEL:-0}" = "1" ] && [ -z "$PROXY_PID" ]; then
+  trap - EXIT
+  exec "${FHC_CLAUDE:-claude}" --system-prompt "$PROMPT" --tools "Bash" ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} --settings "$SETTINGS" ${FIRST[@]+"${FIRST[@]}"}
+fi
+run_claude ${FIRST[@]+"${FIRST[@]}"}
+
+HANDOFFS=0
+CHECKS=0
+FINAL=$RC
+while :; do
+  SID="$(current_sid)"
+  printf '%s\t%s\t%s\n' "$(now)" "${SID:-?}" "$RC" >> "$RUN_DIR/sessions.tsv"
+  if [ "$RC" != "0" ]; then
+    echo "fhc: claude exited with $RC; no finish check or handoff" >&2
+    FINAL=$RC; break
+  fi
+  # Handoff: a non-empty note starts a new session with the note as its only message.
+  if [ "$HEADLESS" = "1" ] && [ -s "$HANDOFF_FILE" ]; then
+    NOTE="$RUN_DIR/handoff-$((HANDOFFS + 1)).md"
+    mv "$HANDOFF_FILE" "$NOTE"
+    if [ "$HANDOFFS" -ge "$MAX_HANDOFFS" ]; then
+      echo "fhc: handoff limit ($MAX_HANDOFFS) reached; note kept in $NOTE, not started" >&2
+    else
+      HANDOFFS=$((HANDOFFS + 1))
+      NEW_SID="$(new_uuid)"
+      printf '%s\t%s\t%s\t%s\t%s\n' "$(now)" "$SID" "$NEW_SID" "$(wc -c < "$NOTE" | tr -d ' ')" "$NOTE" \
+        >> "$RUN_DIR/handoffs.tsv"
+      echo "fhc: handoff $HANDOFFS: session $SID -> $NEW_SID ($NOTE)" >&2
+      SID="$NEW_SID"; rm -f "$SID_FILE"
+      run_claude ${BASE[@]+"${BASE[@]}"} --session-id "$NEW_SID" < "$NOTE"
+      continue
+    fi
+  fi
+  [ -n "$DONE_CMD" ] || break
+  CHECKS=$((CHECKS + 1))
+  OUT="$RUN_DIR/check-$CHECKS.log"
+  set +e
+  (cd "$START_DIR" && bash -c "$DONE_CMD" < /dev/null > "$OUT" 2>&1)
+  CRC=$?
+  set -e
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(now)" "$CHECKS" "$SID" "$CRC" "$OUT" >> "$RUN_DIR/checks.tsv"
+  FINAL=$CRC
+  if [ "$CRC" = "0" ]; then
+    echo "fhc: finish check passed (run $CHECKS)" >&2; break
+  fi
+  if [ "$HEADLESS" != "1" ]; then
+    echo "fhc: finish check failed with exit $CRC: $DONE_CMD (output: $OUT)" >&2
+    tail -n 20 "$OUT" >&2 || true
+    echo "fhc: not resumed automatically in interactive mode; to go on: fhc --resume $SID" >&2
+    break
+  fi
+  if [ "$CHECKS" -ge "$DONE_TRIES" ]; then
+    echo "fhc: finish check failed $CHECKS of $DONE_TRIES times (exit $CRC); giving up (output: $OUT)" >&2
+    break
+  fi
+  if [ -z "$SID" ]; then
+    echo "fhc: finish check failed (exit $CRC) but the session id is unknown, so it cannot be resumed" >&2
+    break
+  fi
+  MSG="$RUN_DIR/check-$CHECKS.msg"
+  {
+    echo "[harness] The finish check failed (attempt $CHECKS of $DONE_TRIES)."
+    echo "Command: $DONE_CMD"
+    echo "Exit code: $CRC"
+    echo "Last 60 lines of its output:"
+    echo
+    if [ -s "$OUT" ]; then tail -n 60 "$OUT"; else echo "(no output)"; fi
+    echo
+    echo "Fix the cause, then end your turn; the check runs again."
+  } > "$MSG"
+  echo "fhc: finish check failed (exit $CRC, attempt $CHECKS of $DONE_TRIES); resuming session $SID" >&2
+  run_claude ${BASE[@]+"${BASE[@]}"} --resume "$SID" < "$MSG"
+done
+exit "$FINAL"

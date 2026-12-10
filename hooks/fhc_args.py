@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Split fhc's command line into fhc's own flags and the arguments passed to claude.
+
+fhc's flags: --transcript, --delegate, --done CMD (or --done=CMD), --done-tries N (or --done-tries=N). They are
+removed; every other argument goes to claude unchanged and in order. To tell a flag's value from the prompt,
+claude's flags are walked the way its parser (commander) reads them: a flag listed in VALUE takes the next
+argument, one in VARIADIC takes every following argument up to the next one that starts with "-", one in OPTIONAL
+takes the next argument unless it starts with "-". Tables from `claude --help` of Claude Code 2.1.340; an unknown
+flag is taken to have no value. Nothing after "--" is read as a flag.
+
+Besides the pass-through list it gives the "base" arguments for a follow-up headless run of the same setup (a
+--done resume or a handoff): the pass-through list without prompt words and without the flags that pick a
+session (-c, -r, --session-id, --fork-session, --from-pr, --teleport); the launcher adds --resume ID or
+--session-id NEW and sends the message on stdin.
+
+It also gives the "inherit" arguments for --delegate: the permission-related flags among the pass-through list,
+with their values, verbatim and in order (INHERIT). fhc adds one --settings (the user's last --settings) and writes
+the list to the run's delegate file; tools/fhc-sub passes exactly these to a sub-session, so a sub-session gets the
+parent's permission flags and nothing wider.
+
+Every --settings (`--settings X` or `--settings=X`, a file path or inline JSON) is taken out of the pass-through,
+base and inherit lists and returned in order in "settings": Claude Code keeps only the last --settings, so fhc merges
+them with its own into the one --settings it passes (hooks/fhc_settings.py).
+
+Usage: fhc_args.py ARG...   Output, NUL-separated: transcript, done command ("" = none), done tries, headless,
+resuming, user's --session-id ("" = none), delegate, inherit args as a JSON list, user settings values as a JSON
+list, the index of "--" in the pass-through list (-1 = none), then a count and that many pass-through args, then a
+count and that many base args. Exit 2 with a message on a bad fhc flag.
+"""
+import json
+import os
+import re
+import sys
+
+VALUE = {"--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file", "--autocompact",
+         "--debug-file", "--effort", "--environment", "--fallback-model", "--input-format", "--json-schema",
+         "--max-budget-usd", "--model", "-n", "--name", "--output-format", "--permission-mode",
+         "--permission-prompts", "--permission-prompt-tool", "--plugin-dir", "--plugin-url",
+         "--remote-control-session-name-prefix", "--session-id", "--setting-sources", "--settings",
+         "--system-prompt", "--system-prompt-file", "--system-prompt-snapshot", "--resume-session-at"}
+VARIADIC = {"--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools",
+            "--file", "--mcp-config", "--tools"}
+OPTIONAL = {"--cloud", "-d", "--debug", "--from-pr", "--prompt-suggestions", "--remote-control", "-r", "--resume",
+            "--teleport", "-w", "--worktree"}
+# Flags that choose which session runs: dropped from the base args of a follow-up run.
+SESSION = {"-c", "--continue", "-r", "--resume", "--session-id", "--fork-session", "--from-pr", "--teleport"}
+RESUMING = {"-c", "--continue", "-r", "--resume", "--from-pr", "--teleport"}
+# Flags that decide what a session may do: passed verbatim to a --delegate sub-session. --setting-sources is
+# included because a settings file can hold deny rules (leaving it out could widen the sub); --restricted because it
+# drops settings files; --dangerously-skip-permissions so that fhc-sub sees it and refuses.
+# --allow-dangerously-skip-permissions and --permission-prompt-tool are not passed (narrower without). --settings is
+# not in this list: fhc keeps the last --settings (as claude does), merges it with its own into one file and adds `--settings FILE` for the sub itself.
+INHERIT = {"--permission-mode", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
+           "--add-dir", "--setting-sources", "--restricted", "--dangerously-skip-permissions"}
+WHOLE = re.compile(r"^[0-9]+$")
+
+
+class ArgError(Exception):
+    pass
+
+
+def parse(argv, env=None):
+    env = os.environ if env is None else env
+    res = {"transcript": env.get("FHC_TRANSCRIPT") == "1", "delegate": env.get("FHC_DELEGATE") == "1",
+           "inherit": [], "settings": [], "dashdash": -1, "done": "", "tries": 3, "headless": False,
+           "resuming": False, "session_id": "", "pass": [], "base": []}
+    passthrough, base = res["pass"], res["base"]
+    i, n = 0, len(argv)
+
+    def fhc_value(name, a, i):
+        if a.startswith(name + "="):
+            return a[len(name) + 1:], i + 1
+        if i + 1 >= n:
+            raise ArgError(f"{name} needs a value")
+        return argv[i + 1], i + 2
+
+    while i < n:
+        a = argv[i]
+        if a == "--":
+            res["dashdash"] = len(passthrough)
+            passthrough.extend(argv[i:])           # prompt words after "--" are dropped from base
+            break
+        if a == "--transcript":
+            res["transcript"] = True
+            i += 1
+            continue
+        if a == "--delegate":
+            res["delegate"] = True
+            i += 1
+            continue
+        if a == "--done" or a.startswith("--done="):
+            res["done"], i = fhc_value("--done", a, i)
+            if not res["done"].strip():
+                raise ArgError("--done needs a shell command")
+            continue
+        if a == "--done-tries" or a.startswith("--done-tries="):
+            v, i = fhc_value("--done-tries", a, i)
+            if not WHOLE.match(v):
+                raise ArgError(f"--done-tries needs a whole number, not {v!r}")
+            res["tries"] = int(v)
+            if res["tries"] < 1:
+                raise ArgError("--done-tries must be at least 1")
+            continue
+        if a == "--settings" or a.startswith("--settings="):
+            v, i = fhc_value("--settings", a, i)
+            res["settings"].append(v)
+            continue
+        if not a.startswith("-") or a == "-":
+            passthrough.append(a)                  # a prompt word: not in base
+            i += 1
+            continue
+        name, has_eq, _ = a.partition("=")
+        group = [a]
+        j = i + 1
+        if not has_eq:
+            if name in VALUE:
+                if j < n:
+                    group.append(argv[j])
+                    j += 1
+            elif name in VARIADIC:
+                while j < n and not argv[j].startswith("-"):
+                    group.append(argv[j])
+                    j += 1
+            elif name in OPTIONAL:
+                if j < n and not argv[j].startswith("-"):
+                    group.append(argv[j])
+                    j += 1
+        if name in ("-p", "--print"):
+            res["headless"] = True
+        if name in RESUMING:
+            res["resuming"] = True
+        if name == "--session-id":
+            res["session_id"] = a.partition("=")[2] if has_eq else (group[1] if len(group) > 1 else "")
+        passthrough.extend(group)
+        if name in INHERIT:
+            res["inherit"].extend(group)
+        if name not in SESSION:
+            base.extend(group)
+        i = j
+    return res
+
+
+def main():
+    try:
+        r = parse(sys.argv[1:])
+    except ArgError as e:
+        print(f"fhc: {e}", file=sys.stderr)
+        return 2
+    fields = ["1" if r["transcript"] else "0", r["done"], str(r["tries"]), "1" if r["headless"] else "0",
+              "1" if r["resuming"] else "0", r["session_id"], "1" if r["delegate"] else "0",
+              json.dumps(r["inherit"]), json.dumps(r["settings"]), str(r["dashdash"]),
+              str(len(r["pass"]))] + r["pass"] \
+        + [str(len(r["base"]))] + r["base"]
+    sys.stdout.write("".join(f + "\0" for f in fields))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

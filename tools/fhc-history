@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""fhc-history: search (or list) Claude Code session transcripts for a project. Read-only.
+
+  fhc-history [--project DIR] [--all-projects] [--days N] [--fhc-only] [--limit N] WORDS...
+  fhc-history --list [--project DIR] [--all-projects] [--days N] [--fhc-only]
+
+Sessions live in ~/.claude/projects/<path with non-alphanumerics as "-">/<id>.jsonl
+(subagents under <id>/subagents/). By default the project is the git root of the
+current directory plus the folders of its git worktrees. All WORDS must occur
+(case-insensitive) in the same text block: a user/assistant text, a tool command
+(Bash command etc.) or a tool result. Quote a phrase to match it as one unit.
+"""
+import argparse
+import datetime
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+
+def claude_dir():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def encode_path(p):
+    return re.sub(r"[^A-Za-z0-9]", "-", p)
+
+
+def git_out(args, cwd):
+    try:
+        r = subprocess.run(["git", "-C", cwd] + args, capture_output=True, text=True, timeout=15)
+        return r.stdout if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def project_roots(project):
+    start = os.path.realpath(project or os.getcwd())
+    top = git_out(["rev-parse", "--show-toplevel"], start).strip()
+    roots = [os.path.realpath(top)] if top else [start]
+    if top:
+        for line in git_out(["worktree", "list", "--porcelain"], start).splitlines():
+            if line.startswith("worktree "):
+                p = os.path.realpath(line[9:])
+                if p not in roots:
+                    roots.append(p)
+    return roots
+
+
+def file_cwd(path):
+    try:
+        with open(path, errors="replace") as f:
+            for i, line in enumerate(f):
+                if '"cwd"' in line:
+                    try:
+                        c = json.loads(line).get("cwd")
+                    except ValueError:
+                        c = None
+                    if c:
+                        return c
+                if i > 60:
+                    break
+    except OSError:
+        pass
+    return None
+
+
+def under(path, roots):
+    path = os.path.realpath(path)
+    return any(path == r or path.startswith(r + os.sep) for r in roots)
+
+
+def project_dirs(args):
+    base = os.path.join(claude_dir(), "projects")
+    if not os.path.isdir(base):
+        return []
+    names = sorted(os.listdir(base))
+    if args.all_projects:
+        return [os.path.join(base, n) for n in names if os.path.isdir(os.path.join(base, n))]
+    roots = project_roots(args.project)
+    encs = [encode_path(r) for r in roots]
+    out = []
+    for n in names:
+        d = os.path.join(base, n)
+        if not os.path.isdir(d):
+            continue
+        if n in encs or any(len(e) > 200 and n.startswith(e[:200]) for e in encs):
+            out.append(d)
+        elif any(n.startswith(e + "-") for e in encs):
+            # could be a subdirectory of the project, or a sibling named foo-bar: check cwd
+            fs = glob.glob(os.path.join(d, "*.jsonl"))
+            if fs:
+                c = file_cwd(max(fs, key=os.path.getmtime))
+                if c and under(c, roots):
+                    out.append(d)
+    return out
+
+
+def session_files(pdirs, cutoff):
+    """[(path, session_id)] for main and subagent transcripts, newest file first."""
+    res = []
+    for d in pdirs:
+        for p in glob.glob(os.path.join(d, "*.jsonl")):
+            res.append((p, os.path.basename(p)[:-6]))
+        for p in glob.glob(os.path.join(d, "*", "subagents", "*.jsonl")):
+            res.append((p, os.path.basename(os.path.dirname(os.path.dirname(p)))))
+    if cutoff:
+        res = [r for r in res if os.path.getmtime(r[0]) >= cutoff]
+    res.sort(key=lambda r: os.path.getmtime(r[0]), reverse=True)
+    return res
+
+
+def is_fhc(sid):
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if not xdg or not os.path.isabs(xdg):
+        xdg = os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.exists(os.path.join(xdg, "fhc", "sessions", sid + ".json"))
+
+
+def parse_ts(s):
+    try:
+        return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def fmt_ts(t):
+    return datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M") if t else "?"
+
+
+def content_str(c):
+    """Flatten tool_result/text content (str or list of blocks) to text."""
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        parts = []
+        for b in c:
+            if isinstance(b, str):
+                parts.append(b)
+            elif isinstance(b, dict):
+                if isinstance(b.get("text"), str):
+                    parts.append(b["text"])
+                elif "content" in b:
+                    parts.append(content_str(b["content"]))
+        return "\n".join(parts)
+    return ""
+
+
+def input_str(inp):
+    if isinstance(inp, dict):
+        return "\n".join(str(v) if isinstance(v, (str, int, float)) else json.dumps(v)
+                         for v in inp.values())
+    return str(inp)
+
+
+def blocks(obj):
+    """Yield (index, kind, text) for searchable parts of one transcript line."""
+    typ = obj.get("type")
+    msg = obj.get("message")
+    if typ not in ("user", "assistant") or not isinstance(msg, dict):
+        return
+    role = msg.get("role") or typ
+    c = msg.get("content")
+    if isinstance(c, str):
+        yield 0, role, c
+        return
+    if not isinstance(c, list):
+        return
+    for i, b in enumerate(c):
+        if isinstance(b, str):
+            yield i, role, b
+        elif not isinstance(b, dict):
+            continue
+        elif b.get("type") == "text":
+            yield i, role, b.get("text") or ""
+        elif b.get("type") == "tool_use":
+            yield i, "tool_use:" + str(b.get("name")), input_str(b.get("input"))
+        elif b.get("type") == "tool_result":
+            yield i, "tool_result", content_str(b.get("content"))
+
+
+def real_prompt(obj):
+    """Text of a genuine user prompt, else None."""
+    if obj.get("type") != "user" or obj.get("isMeta") or obj.get("isSidechain"):
+        return None
+    msg = obj.get("message") or {}
+    c = msg.get("content")
+    if isinstance(c, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+            return None
+        c = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+    if not isinstance(c, str) or not c.strip():
+        return None
+    return c
+
+
+def excerpt(text, words, width=70):
+    low = text.lower()
+    pos = min((low.find(w) for w in words if low.find(w) >= 0), default=0)
+    a, b = max(0, pos - width), min(len(text), pos + width + len(words[0]))
+    s = re.sub(r"\s+", " ", text[a:b]).strip()
+    return ("..." if a > 0 else "") + s + ("..." if b < len(text) else "")
+
+
+def safe_prefilter(words):
+    return all(w.isascii() and not re.search(r'["\\\x00-\x1f]', w) for w in words)
+
+
+def cmd_search(args):
+    words = [w.lower() for w in args.words]
+    cutoff = None
+    if args.days is not None:
+        cutoff = datetime.datetime.now().timestamp() - args.days * 86400
+    files = session_files(project_dirs(args), cutoff)
+    if args.fhc_only:
+        files = [f for f in files if is_fhc(f[1])]
+    prefilter = safe_prefilter(words)
+    seen, hits = set(), []
+    for path, sid in files:
+        try:
+            f = open(path, errors="replace")
+        except OSError:
+            continue
+        with f:
+            for ln, line in enumerate(f, 1):
+                low = line.lower()
+                if prefilter and not all(w in low for w in words):
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                ts = parse_ts(obj.get("timestamp") or "")
+                if cutoff and ts and ts < cutoff:
+                    continue
+                uid = obj.get("uuid") or hashlib.sha1(line.encode("utf-8", "replace")).hexdigest()
+                for idx, kind, text in blocks(obj):
+                    t = text.lower()
+                    if not all(w in t for w in words):
+                        continue
+                    key = (uid, idx)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    hits.append((ts or os.path.getmtime(path), sid, kind, path, ln, text))
+    hits.sort(key=lambda h: h[0], reverse=True)
+    shown = hits[:args.limit]
+    for ts, sid, kind, path, ln, text in shown:
+        print("%s  %s  %s%s" % (fmt_ts(ts), sid, kind, "  [fhc]" if is_fhc(sid) else ""))
+        print("  %s:%d" % (path, ln))
+        print("  " + excerpt(text, words))
+    print("%d match(es)%s" % (len(hits), "" if len(hits) <= args.limit else ", showing %d (--limit)" % args.limit),
+          file=sys.stderr)
+    return 0 if hits else 1
+
+
+def cmd_list(args):
+    cutoff = None
+    if args.days is not None:
+        cutoff = datetime.datetime.now().timestamp() - args.days * 86400
+    rows = []
+    for d in project_dirs(args):
+        for p in glob.glob(os.path.join(d, "*.jsonl")):
+            sid = os.path.basename(p)[:-6]
+            if args.fhc_only and not is_fhc(sid):
+                continue
+            first = last = None
+            prompts, first_prompt, seen = 0, "", set()
+            try:
+                f = open(p, errors="replace")
+            except OSError:
+                continue
+            with f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    ts = parse_ts(obj.get("timestamp") or "")
+                    if ts:
+                        first = ts if first is None or ts < first else first
+                        last = ts if last is None or ts > last else last
+                    pr = real_prompt(obj)
+                    if pr is None:
+                        continue
+                    uid = obj.get("uuid") or hashlib.sha1(line.encode("utf-8", "replace")).hexdigest()
+                    if uid in seen:
+                        continue
+                    seen.add(uid)
+                    prompts += 1
+                    if not first_prompt:
+                        first_prompt = re.sub(r"\s+", " ", pr).strip()
+            last = last or os.path.getmtime(p)
+            if cutoff and last < cutoff:
+                continue
+            rows.append((last, first or last, sid, prompts, first_prompt))
+    rows.sort(reverse=True)
+    print("%-36s  %-16s  %-16s  %7s  %-3s  %s" % ("SESSION", "START", "LAST", "PROMPTS", "FHC", "FIRST PROMPT"))
+    for last, first, sid, n, fp in rows:
+        print("%-36s  %-16s  %-16s  %7d  %-3s  %s" % (sid, fmt_ts(first), fmt_ts(last), n,
+              "yes" if is_fhc(sid) else "no", fp[:70] + ("..." if len(fp) > 70 else "")))
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="fhc-history", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--project", help="project directory (default: git root of cwd)")
+    ap.add_argument("--all-projects", action="store_true")
+    ap.add_argument("--days", type=float, help="only sessions/lines from the last N days")
+    ap.add_argument("--fhc-only", action="store_true", help="only sessions started by fhc")
+    ap.add_argument("--list", action="store_true", help="list sessions instead of searching")
+    ap.add_argument("--limit", type=int, default=30, help="max matches shown (default 30)")
+    ap.add_argument("words", nargs="*", metavar="WORDS")
+    args = ap.parse_args()
+    if args.list:
+        return cmd_list(args)
+    if not args.words:
+        ap.error("give WORDS to search for, or --list")
+    return cmd_search(args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(0)
+    except KeyboardInterrupt:
+        sys.exit(130)
