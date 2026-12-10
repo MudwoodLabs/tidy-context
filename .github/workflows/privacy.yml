@@ -1,6 +1,7 @@
 # Keeps private details out of this public repo: names, machine and project names (the PRIVATE_PATTERNS secret),
 # real home paths, private IPs, email addresses and credentials. "scan" is a required check on main.
-# The log names where a hit is and its kind, never the matched text.
+# The log names where a hit is and its kind, never the matched text; PR text is read from the event file, not env,
+# because the log prints every step's env.
 name: privacy
 on:
   pull_request:
@@ -20,15 +21,14 @@ jobs:
         env:
           PRIVATE_PATTERNS: ${{ secrets.PRIVATE_PATTERNS }}
           EVENT: ${{ github.event_name }}
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           status=0
           python3 tools/check-private.py --diff "$BASE" "$HEAD" || status=1
           if [ "$EVENT" = pull_request ]; then
-            printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" > "$RUNNER_TEMP/pr.txt"
+            # Read from the event file, never through env: the log prints a step's env, and would repeat the text.
+            python3 -c 'import json,os,sys; pr=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["pull_request"]; sys.stdout.write((pr.get("title") or "") + "\n" + (pr.get("body") or "") + "\n")' > "$RUNNER_TEMP/pr.txt"
             python3 tools/check-private.py --file "$RUNNER_TEMP/pr.txt" "PR title and description" || status=1
           fi
           python3 tools/check-private.py --tree || status=1
@@ -53,7 +53,6 @@ jobs:
       - name: Old description (delete that revision from the "edited" menu if this fails)
         env:
           PRIVATE_PATTERNS: ${{ secrets.PRIVATE_PATTERNS }}
-          OLD_BODY: ${{ github.event.changes.body.from }}
         run: |
-          printf '%s\n' "$OLD_BODY" > "$RUNNER_TEMP/old.txt"
+          python3 -c 'import json,os,sys; e=json.load(open(os.environ["GITHUB_EVENT_PATH"])); sys.stdout.write(e["changes"]["body"]["from"] + "\n")' > "$RUNNER_TEMP/old.txt"
           python3 tools/check-private.py --file "$RUNNER_TEMP/old.txt" "previous PR description"
