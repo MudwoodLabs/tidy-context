@@ -120,7 +120,8 @@ fi
 TRANSCRIPT="$RUN_DIR/transcript.json"
 PROXY_PID=""
 SETTINGS=""
-trap 'if [ -n "$SETTINGS" ]; then rm -f "$SETTINGS"; fi; if [ -n "$PROXY_PID" ]; then kill "$PROXY_PID" 2>/dev/null || true; fi' EXIT
+SETTINGS_DIR=""
+trap 'if [ -n "$SETTINGS_DIR" ]; then rm -rf "$SETTINGS_DIR"; fi; if [ -n "$PROXY_PID" ]; then kill "$PROXY_PID" 2>/dev/null || true; fi' EXIT
 if [ -n "$PROXY_MODE" ]; then
   PORT_FILE="$RUN_DIR/port"
   PASSTHROUGH=0; if [ "$PROXY_MODE" = "usage" ]; then PASSTHROUGH=1; fi
@@ -155,7 +156,10 @@ PROXY_METER=0; if [ "$PROXY_MODE" = "transcript" ]; then PROXY_METER=1; fi
 # One settings file: the user's --settings merged with fhc's own (hooks/fhc_settings.py). With --delegate it also
 # checks that this session may run any Bash command (else exit 2) and writes, mode 0400, the run's delegate file
 # (permission flags, directory, upstream, depth) that fhc-sub reads, and user-settings.json for the sub.
-SETTINGS="$(mktemp "${TMPDIR:-/tmp}/fhc-settings.XXXXXX.json")"
+# The X's must end the template: BSD mktemp (macOS) does not replace X's followed by a suffix, so a ".json" after
+# them made every run use one literal file name, and a second fhc at the same time (or fhc-sub) failed.
+SETTINGS_DIR="$(mktemp -d "${TMPDIR:-/tmp}/fhc-settings.XXXXXX")"
+SETTINGS="$SETTINGS_DIR/settings.json"
 SID_FILE="$RUN_DIR/session_id"
 UPSTREAM=""
 if [ -n "$PROXY_PID" ]; then UPSTREAM="${ORIG_BASE_URL:--}"; fi   # "-" = no base URL
@@ -245,7 +249,7 @@ fi
 current_sid() { if [ -s "$SID_FILE" ]; then cat "$SID_FILE"; else printf '%s' "$SID"; fi; }
 rm -f "$SID_FILE"
 # The VS Code panel stops the process it started; with nothing to do afterwards (no proxy), become claude so that
-# stop reaches it directly. The temp settings file stays behind in $TMPDIR (a few KB).
+# stop reaches it directly. The temp settings folder stays behind in $TMPDIR (a few KB).
 if [ "${FHC_PANEL:-0}" = "1" ] && [ -z "$PROXY_PID" ]; then
   trap - EXIT
   exec "${FHC_CLAUDE:-claude}" --system-prompt "$PROMPT" --tools "Bash" ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} --settings "$SETTINGS" ${FIRST[@]+"${FIRST[@]}"}
