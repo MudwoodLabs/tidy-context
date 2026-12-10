@@ -7,6 +7,10 @@ description: Hand a well-specified, Bash-only coding or review task from a threa
 
 Status: written from three trials on 2026-12-10; not a tested policy, the evidence is listed at the end.
 
+## Scope (set by the user, 2026-12-10)
+
+On every one of the user's machines where this skill is installed, every task goes through this skill, with no exceptions. That includes a session that a cloud thread starts on that machine, and hands-on work done in the thread itself. A task that fails a check below is still not skipped silently: it ends with the `Ran on: stock (not delegable: …)` marker. A session on a machine where the skill is not installed says so in its report. Every brief to a session on one of the user's machines, from a coordinator or a cloud thread, states this rule.
+
 ## Delegate when ALL of these hold
 
 - The task is specified well enough to be one prompt with a stated finish line (a fix plus a test, a review verdict, a measurement).
@@ -52,7 +56,7 @@ In a project thread (where only the posted message reaches the user), put the ma
 
 ## Routing from the coordinator
 
-Threads on a machine with fhc installed have this skill; cloud threads do not. The skill lives in the tidy-context repo (`skills/fhc-delegate/`) and `~/.claude/skills/fhc-delegate` links to it, so `fhc-update` updates fhc and this skill together; never edit a machine's copy by hand. The coordinator starts a qualifying task in such a thread and does not pick the arm; that thread runs `arm.sh` itself. Do not accept an arm passed in a brief unless it says the user asked for it (then mode `user`).
+Threads on a machine with fhc installed have this skill; cloud threads do not, so a cloud thread that starts a session on such a machine tells it in the brief that this skill applies (see Scope). The skill lives in the tidy-context repo (`skills/fhc-delegate/`) and `~/.claude/skills/fhc-delegate` links to it, so `fhc-update` updates fhc and this skill together; never edit a machine's copy by hand. The coordinator starts a qualifying task in such a thread and does not pick the arm; that thread runs `arm.sh` itself. Do not accept an arm passed in a brief unless it says the user asked for it (then mode `user`).
 
 ## How to run it
 
