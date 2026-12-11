@@ -150,8 +150,7 @@ when to use which model. fhc puts `tools/` on the session's `PATH`, so there is 
   when the delegate file is not a parent's (`depth` 0), or when an `fhc-sub` process is among its ancestors
   (`/proc` on Linux, `ps` elsewhere).
 - The sub runs in the parent's starting directory with `FHC_SNAPSHOT=0`, no `--transcript`, and the API base URL
-  the parent had before its own proxy (so `bench/run.sh` with `BENCH_FHC_ARGS=--delegate` counts sub calls in
-  `usage.jsonl`; `meta.json` records the flag). It is stopped after `FHC_SUB_TIMEOUT` seconds (default 900): SIGTERM
+  the parent had before its own proxy (so a usage-logging proxy in front counts sub calls). It is stopped after `FHC_SUB_TIMEOUT` seconds (default 900): SIGTERM
   to its process group, then SIGKILL to whatever is left of the group after 5 s (a child that ignores SIGTERM too).
 - Output: the result text on stdout, `[sub] model … cost $… turns … time …` on stderr, and a row in
   `<run dir>/sub-usage.jsonl` (model, usage, Claude Code's `total_cost_usd`, `cost_usd` priced with the meter's
@@ -193,7 +192,7 @@ Settings (environment variables):
 
 By default no proxy runs. The meter is a PostToolUse hook: after each tool call it reads the session's JSONL
 (Claude Code gives the hook its path), counts each API response once (one response is written as several lines
-with the same message id), prices it with the same `usage_cost()` the proxy and `bench/` use, and returns
+with the same message id), prices it with the same `usage_cost()` the proxy uses, and returns
 `[harness] turn N | context X tokens | total in Y (cached Z) out W | $C API-equivalent | M min elapsed` as
 additional context, which the model sees after the tool result. It waits up to 2 s for the response that called the
 tool to reach the file; on any error it prints nothing and the tool call goes on. Unlike the proxy's meter it
@@ -244,7 +243,7 @@ Claude Code also sends requests FreeHand never has to handle, because FreeHand o
 - The proxy listens on 127.0.0.1 only and requires the run's random token as the first path segment of every
   request (`ANTHROPIC_BASE_URL=http://127.0.0.1:PORT/fhc-TOKEN`; Claude Code 2.1.340 keeps the base URL's path).
   Other users and processes on the machine cannot use it without the token; processes started inside the session
-  inherit `ANTHROPIC_BASE_URL` and can. A proxy started without `FHC_PROXY_TOKEN` (as `bench/run.sh` does) checks
+  inherit `ANTHROPIC_BASE_URL` and can. A proxy started without `FHC_PROXY_TOKEN` (as a benchmark harness might) checks
   nothing.
 
 ### What differs from FreeHand

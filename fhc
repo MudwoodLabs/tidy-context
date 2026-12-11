@@ -102,8 +102,8 @@ if [ "$DELEGATE" = "1" ] && [ "${FHC_DELEGATE_DEPTH:-0}" -ge 1 ] 2>/dev/null; th
   DELEGATE=0
 fi
 # The API endpoint before fhc's own proxy (if any) starts: a sub-session goes there directly, not through this
-# session's proxy (whose transcript mode would take it for the main conversation). Under bench/run.sh this is the
-# bench's usage proxy, so sub-sessions are counted.
+# session's proxy (whose transcript mode would take it for the main conversation). If a usage-logging proxy runs in front,
+# this is that proxy, so sub-sessions are counted.
 ORIG_BASE_URL="${ANTHROPIC_BASE_URL:-}"
 
 new_uuid() { python3 -c 'import uuid; print(uuid.uuid4())'; }
