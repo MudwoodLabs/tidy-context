@@ -46,6 +46,7 @@ import hmac
 import json
 import mimetypes
 import os
+import socketserver
 import ssl
 import sys
 import threading
@@ -923,11 +924,19 @@ class Handler(BaseHTTPRequestHandler):
         self._forward("GET")
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind calls socket.getfqdn(host), a reverse lookup of 127.0.0.1 that took 35 s on a macOS
+        # runner (measured 2026-12-11) and made fhc give up waiting for the port file. Nothing here uses server_name.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 def main():
     os.umask(0o077)  # transcript, state, log and captures hold the conversation: owner only
     for e in CONFIG_ERRORS:
         log(e)
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    srv = Server(("127.0.0.1", 0), Handler)
     with open(sys.argv[1], "w") as f:
         f.write(str(srv.server_address[1]))
     srv.serve_forever()

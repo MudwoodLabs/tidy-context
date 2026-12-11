@@ -89,6 +89,31 @@ def tool_pair(tid, output):
 
 
 class ProxyTest(unittest.TestCase):
+    def test_started_proxy_never_reverse_looks_up_its_address(self):
+        # http.server's bind calls socket.getfqdn(), which took 35 s on a macOS runner and made fhc give up on the
+        # port file. Run the real entry point (main) with getfqdn made to fail: it must still write the port.
+        import subprocess, sys, time
+        port = os.path.join(tempfile.mkdtemp(), "port")
+        code = ("import socket, sys, importlib.util\n"
+                "def boom(*a): raise AssertionError('reverse lookup')\n"
+                "socket.getfqdn = boom\n"
+                "spec = importlib.util.spec_from_file_location('hp', sys.argv[2])\n"
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+                "sys.argv = ['hp', sys.argv[1]]; m.main()\n")
+        env = dict(os.environ, FHC_UPSTREAM="http://127.0.0.1:9", FHC_TRANSCRIPT=os.path.join(os.path.dirname(port), "t.json"),
+                   FHC_STATE_DIR=os.path.dirname(port), FHC_PROXY_LOG=os.path.join(os.path.dirname(port), "p.log"))
+        p = subprocess.Popen([sys.executable, "-c", code, port, PROXY], env=env, stderr=subprocess.PIPE, text=True)
+        try:
+            for _ in range(100):
+                if os.path.exists(port) and os.path.getsize(port) or p.poll() is not None:
+                    break
+                time.sleep(0.1)
+            err = p.stderr.read() if p.poll() is not None else ""
+            self.assertTrue(os.path.exists(port) and os.path.getsize(port), err[-500:])
+            self.assertGreater(int(open(port).read()), 0)
+        finally:
+            p.kill(); p.wait(); p.stderr.close()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         Upstream.seen, Upstream.input_tokens, Upstream.reject = [], 1000, None
