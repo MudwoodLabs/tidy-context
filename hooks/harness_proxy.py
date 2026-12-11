@@ -86,7 +86,7 @@ KEEP = env_int("FHC_TRIM_KEEP", 10)
 MIN_CHARS = env_int("FHC_TRIM_MIN_CHARS", 2000)
 NUDGE = env_int("FHC_TRIM_NUDGE_TOKENS", 150000)              # 0 = off; not in FreeHand
 # Required path prefix /fhc-TOKEN of every request (fhc puts it in ANTHROPIC_BASE_URL, which Claude Code 2.1.340
-# keeps as a prefix of every path it requests). Unset: no check (bench/run.sh starts the proxy without one).
+# keeps as a prefix of every path it requests). Unset: no check.
 TOKEN = os.environ.get("FHC_PROXY_TOKEN") or ""
 PREFIX = f"/fhc-{TOKEN}" if TOKEN else ""
 MARK = "You run inside a minimal framework"

@@ -21,17 +21,21 @@ jobs:
         env:
           PRIVATE_PATTERNS: ${{ secrets.PRIVATE_PATTERNS }}
           EVENT: ${{ github.event_name }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           status=0
-          python3 tools/check-private.py --diff "$BASE" "$HEAD" || status=1
+          # A fork's PR gets no secrets, so it cannot read the private list: run the built-in checks only (home paths,
+          # IPs, emails, credentials). The full list-based scan runs again on the push to main after the merge.
+          flag=""; [ "$IS_FORK" = true ] && flag=--no-private-list
+          python3 tools/check-private.py $flag --diff "$BASE" "$HEAD" || status=1
           if [ "$EVENT" = pull_request ]; then
             # Read from the event file, never through env: the log prints a step's env, and would repeat the text.
             python3 -c 'import json,os,sys; pr=json.load(open(os.environ["GITHUB_EVENT_PATH"]))["pull_request"]; sys.stdout.write((pr.get("title") or "") + "\n" + (pr.get("body") or "") + "\n")' > "$RUNNER_TEMP/pr.txt"
-            python3 tools/check-private.py --file "$RUNNER_TEMP/pr.txt" "PR title and description" || status=1
+            python3 tools/check-private.py $flag --file "$RUNNER_TEMP/pr.txt" "PR title and description" || status=1
           fi
-          python3 tools/check-private.py --tree || status=1
+          python3 tools/check-private.py $flag --tree || status=1
           exit $status
       - uses: actions/setup-go@v5
         with:
@@ -46,7 +50,7 @@ jobs:
 
   # A description edited to take something out still shows the old text in GitHub's "edited" history.
   old-description:
-    if: github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.body
+    if: github.event_name == 'pull_request' && github.event.action == 'edited' && github.event.changes.body && !github.event.pull_request.head.repo.fork
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

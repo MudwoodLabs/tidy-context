@@ -27,7 +27,7 @@ goes on stdin. fhc-sub takes no flag but --model, refuses a parent that ran with
 --dangerously-skip-permissions (or an unknown mode or flag in the list), and adds no permission mode of its own:
 when the parent named none, the sub's mode comes from the same settings as the parent's. Other settings for the
 sub: FHC_SNAPSHOT=0 (the parent snapshots the folder), no --transcript, no --delegate, and ANTHROPIC_BASE_URL as
-the parent had it before its own proxy (under bench/run.sh: the bench proxy, so the bench counts sub-sessions).
+the parent had it before its own proxy (a usage-logging proxy in front then counts sub-sessions).
 
 The sub-session is stopped after FHC_SUB_TIMEOUT seconds (default 900): SIGTERM to its process group, then SIGKILL
 to whatever is left of the group 5 s later (at once if nothing is). If fhc-sub itself gets SIGTERM, SIGINT or SIGHUP

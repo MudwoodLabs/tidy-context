@@ -7,9 +7,9 @@ description: Hand a well-specified, Bash-only coding or review task from a threa
 
 Status: written from three trials on 2026-12-10; not a tested policy, the evidence is listed at the end.
 
-## Scope (set by the user, 2026-12-10)
+## Scope
 
-On every one of the user's machines where this skill is installed, every task goes through this skill, with no exceptions. That includes a session that a cloud thread starts on that machine, and hands-on work done in the thread itself. A task that fails a check below is still not skipped silently: it ends with the `Ran on: stock (not delegable: …)` marker. A session on a machine where the skill is not installed says so in its report. Every brief to a session on one of the user's machines, from a coordinator or a cloud thread, states this rule.
+This skill is meant to apply to every task on a machine where it is installed, including a session that another session starts there. A task that fails a check below is still not skipped silently: it ends with the `Ran on: stock (not delegable: …)` marker. A session on a machine where the skill is not installed says so in its report. If one session briefs another, the brief states this rule.
 
 ## Delegate when ALL of these hold
 
@@ -20,11 +20,13 @@ On every one of the user's machines where this skill is installed, every task go
 
 Do not gate on task length. Short tasks lose little, long ones gain more (reasoned, not yet measured; see "Measure it").
 
-## Keep in the thread
+## Keep in the delegating session
 
 - Anything needing a decision from the user, a skill, MCP, the browser, web lookups, or a cross-project read.
 - High-risk-path work and dedicated security-review runs.
 - Merging, deploys, PRs, memory writes and the final report.
+
+("The thread" below means the session that delegates and reports to the user.)
 
 ## Choose the arm (the user sets the mode)
 
@@ -42,9 +44,9 @@ Modes: `random`, `fhc` (always delegate), `stock` (never delegate). Anything els
 End the reply for every task that went through "Choose the arm" with one marker line, as plain text on its own line, so it shows in the desktop app, the terminal and the VS Code panel alike:
 
 - Delegated: `Ran on: fhc (mode random) · sonnet-5-5 · $0.30 · 54 s` (model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price).
-- Done in the thread: `Ran on: stock (mode random) · <thread model> · why: coin flip` (thread model = what `get_session` reports as `session_context.model`; write `model unknown` if you did not read it; add the cost only if you measured it).
+- Done in the thread: `Ran on: stock (mode random) · <thread model> · why: coin flip` (thread model = the model your session reports; write `model unknown` if you did not read it; add the cost only if you measured it).
 - Mode says never delegate: `Ran on: stock (mode stock) · <thread model> · why: delegation off`.
-- Skipped because the task failed a check above: `Ran on: stock (not delegable) · <thread model> · why: <short reason>`, a few words naming the check it failed, in the project's own terms where it has them: `high-risk path (Tier 2)`, `needs MCP`, `needs a skill`, `needs the browser`, `needs a decision from the user`, `not checkable by running something`.
+- Skipped because the task failed a check above: `Ran on: stock (not delegable) · <thread model> · why: <short reason>`, a few words naming the check it failed, in the project's own terms where it has them: `high-risk path`, `needs MCP`, `needs a skill`, `needs the browser`, `needs a decision from the user`, `not checkable by running something`.
 
 - The user named stock for this task: `Ran on: stock (mode user) · <thread model> · why: user chose`.
 
@@ -52,17 +54,17 @@ Every stock marker ends with `why:` (after the cost, if you write one), so a rea
 
 Use the mode exactly as `arm.sh` printed it, or `user` when the user named the arm. Never write a cost you did not read from a result. The marker is separate from the log line; write both.
 
-In a project thread (where only the posted message reaches the user), put the marker as the last line of the message you post, not in text outside it. Standing mode for threads the coordinator opens: only the file `~/.config/fhc-delegate/mode` reaches them reliably; an environment variable set in the user's terminal may not. `~/.claude/skills/fhc-delegate/arm.sh --show` prints the current mode and where it came from.
+Where only the message you post reaches the user (a chat or hosted thread), put the marker as the last line of that message, not in text outside it. Standing mode for sessions that another session opens: only the file `~/.config/fhc-delegate/mode` reaches them reliably; an environment variable set in the user's terminal may not. `~/.claude/skills/fhc-delegate/arm.sh --show` prints the current mode and where it came from.
 
-## Routing from the coordinator
+## Routing between sessions
 
-Threads on a machine with fhc installed have this skill; cloud threads do not, so a cloud thread that starts a session on such a machine tells it in the brief that this skill applies (see Scope). The skill lives in the tidy-context repo (`skills/fhc-delegate/`) and `~/.claude/skills/fhc-delegate` links to it, so `fhc-update` updates fhc and this skill together; never edit a machine's copy by hand. The coordinator starts a qualifying task in such a thread and does not pick the arm; that thread runs `arm.sh` itself. Do not accept an arm passed in a brief unless it says the user asked for it (then mode `user`).
+Sessions on a machine with fhc installed have this skill; a hosted session elsewhere does not, so one that starts a session on such a machine says in the brief that this skill applies (see Scope). The skill lives in the tidy-context repo (`skills/fhc-delegate/`) and `~/.claude/skills/fhc-delegate` links to it, so `fhc-update` updates fhc and this skill together; never edit a machine's copy by hand. The session that starts a qualifying task does not pick the arm; the session that runs it runs `arm.sh` itself. Do not accept an arm passed in a brief unless it says the user asked for it (then mode `user`).
 
 ## How to run it
 
 1. Fresh worktree from the repo's default branch, e.g. `origin/main` or `origin/master` (one per task). Run fhc inside it.
 2. Prompt file with: the task, the finish line, "do not commit, push, deploy or touch other directories", "say plainly what you could not run; do not claim a pass you did not see", and "You are the delegated session: do this task yourself. Do not hand it to fhc, fhc-delegate or another session, and do not write a 'Ran on:' line; the session that sent this task reports the arm." The delegate loads the same CLAUDE.md files as the thread, so without that line a rule there that says to delegate work, or to end reports with the marker, applies to it too (seen 2026-12-10: a delegated run weighed delegating again and wrote its own marker, naming no arm).
-   For a "does bug X happen" task, the claim is the thread's guess, so the brief must say so:
+   For a "does bug X happen" task, the claim is the delegating session's guess, so the brief must say so:
    - State it as a hypothesis ("I suspect X"), never as background fact.
    - Do not write the expected value or the assertion into the brief. Ask the worker to derive the expected value from the code's own accounting first, and to report `PREMISE: holds` or `PREMISE: fails` with the lines that show it, before writing any test.
    - If the premise fails, the finish line is that report, not a test.
@@ -70,7 +72,7 @@ Threads on a machine with fhc installed have this skill; cloud threads do not, s
 3. `fhc -p "$(cat prompt)" --model <model> --permission-mode acceptEdits --allowedTools "Bash" --output-format json`, in the background, with a Monitor on the result file. Use the cheapest model that fits (Sonnet 5.5 for mechanical fixes; Opus 5.5 only where judgement decides the result).
 4. Read the diff yourself. Re-run the tests the report names. Plant a failure in the code under test and confirm the new test catches it, as the repo rules require.
    For a reproducing test (one that fails on the base), the plant runs the other way: apply the narrowest real fix and check the test passes. A change that only makes the assertion true (in that run, enlarging the field) proves nothing. Before calling it a bug, re-check the premise yourself against the code, not against the worker's report.
-5. Open the PR from the thread, following the project rules.
+5. Open the PR from the delegating session, following the project's rules.
 
 ## Isolation for review-style runs
 
