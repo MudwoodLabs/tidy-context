@@ -62,8 +62,14 @@ Threads on a machine with fhc installed have this skill; cloud threads do not, s
 
 1. Fresh worktree from the repo's default branch, e.g. `origin/main` or `origin/master` (one per task). Run fhc inside it.
 2. Prompt file with: the task, the finish line, "do not commit, push, deploy or touch other directories", "say plainly what you could not run; do not claim a pass you did not see", and "You are the delegated session: do this task yourself. Do not hand it to fhc, fhc-delegate or another session, and do not write a 'Ran on:' line; the session that sent this task reports the arm." The delegate loads the same CLAUDE.md files as the thread, so without that line a rule there that says to delegate work, or to end reports with the marker, applies to it too (seen 2026-12-10: a delegated run weighed delegating again and wrote its own marker, naming no arm).
+   For a "does bug X happen" task, the claim is the thread's guess, so the brief must say so:
+   - State it as a hypothesis ("I suspect X"), never as background fact.
+   - Do not write the expected value or the assertion into the brief. Ask the worker to derive the expected value from the code's own accounting first, and to report `PREMISE: holds` or `PREMISE: fails` with the lines that show it, before writing any test.
+   - If the premise fails, the finish line is that report, not a test.
+   Why: on 2026-12-10 a brief told fhc which value to assert; the test failed on main and looked like a bug, but the expected value was wrong (the app never counted that player as on the field). fhc did what it was asked; the error came from the brief.
 3. `fhc -p "$(cat prompt)" --model <model> --permission-mode acceptEdits --allowedTools "Bash" --output-format json`, in the background, with a Monitor on the result file. Use the cheapest model that fits (Sonnet 5.5 for mechanical fixes; Opus 5.5 only where judgement decides the result).
 4. Read the diff yourself. Re-run the tests the report names. Plant a failure in the code under test and confirm the new test catches it, as the repo rules require.
+   For a reproducing test (one that fails on the base), the plant runs the other way: apply the narrowest real fix and check the test passes. A change that only makes the assertion true (in that run, enlarging the field) proves nothing. Before calling it a bug, re-check the premise yourself against the code, not against the worker's report.
 5. Open the PR from the thread, following the project rules.
 
 ## Isolation for review-style runs
