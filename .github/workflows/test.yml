@@ -1,0 +1,24 @@
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Python version (recorded in the log)
+        run: python3 --version
+      # Run directly (no pipe) so the exit code decides; -v lists every skipped test with its reason.
+      - name: Run tests
+        run: python3 -I -m unittest discover -s tests -v
