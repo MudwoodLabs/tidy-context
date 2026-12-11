@@ -132,7 +132,11 @@ class HistoryTest(unittest.TestCase):
         old = 946684800
         os.utime(self.f1, (old, old))
         os.utime(self.f2, None)
-        out = self.run_tool("--days", "5", "zebra").stdout
+        # The fixture timestamps are fixed dates, so choose a window that holds the 12-05 one (sess-bbb)
+        # and not the 12-01 one (sess-aaa) whatever day the test runs on.
+        import datetime
+        age = (datetime.datetime.now(datetime.timezone.utc) - datetime.datetime(2026, 12, 5, 9, tzinfo=datetime.timezone.utc)).days
+        out = self.run_tool("--days", str(age + 2), "zebra").stdout
         self.assertIn("sess-bbb", out)
         self.assertNotIn("sess-aaa", out)
 
