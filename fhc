@@ -45,6 +45,14 @@
 #   FHC_DELEGATE=1            same as --delegate
 #   FHC_SUB_TIMEOUT=900       with --delegate: seconds before fhc-sub stops a sub-session
 #   FHC_DELEGATE_ANYWAY=1     with --delegate: start even though the session's Bash is restricted
+#   FHC_STOCK_MODELS="sonnet haiku"  models (spaces or commas) that run stock Claude Code instead: an explicit
+#                             --model (the last one) matching an entry (hooks/stock_models.py) drops --system-prompt,
+#                             --tools Bash, the meter hook, fhc's output cap and DISABLE_AUTO_COMPACT; --settings, the
+#                             session-id hook, MCP stripping, --done and handoff stay (their paragraphs go in with
+#                             --append-system-prompt); --transcript and --delegate are ignored. Empty = off. Why:
+#                             FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Sonnet 5.5 at
+#                             41.6% on Terminal-Bench 4 in Claude Code vs 34.9% in FreeHand: one benchmark; Haiku
+#                             was not tested.
 # Per-run files (session ids, check and handoff logs, transcript.json, proxy.log) are in ~/.cache/fhc/runs/.
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -96,10 +104,26 @@ unset FHC_PROXY_URL FHC_PROXY_UPSTREAM
 
 export FHC_RUN_DIR="$RUN_DIR"   # fhc-sub writes sub-usage.jsonl here; the meter reads it
 
+# Stock setup: a --model named in FHC_STOCK_MODELS (default "sonnet haiku"; empty = off) runs stock Claude Code
+# (hooks/stock_models.py). Decided only from an explicit --model passed to claude (the last one counts).
+STOCK_MODEL="$(python3 "$HERE/hooks/stock_models.py" "$@")" || exit 2
+STOCK=0
+if [ -n "$STOCK_MODEL" ]; then
+  STOCK=1
+  echo "fhc: model $STOCK_MODEL is in FHC_STOCK_MODELS: running stock Claude Code (no FreeHand prompt, tools or meter); FHC_STOCK_MODELS= (empty) turns this off" >&2
+fi
+
 # --delegate: one level only. A sub-session (FHC_DELEGATE_DEPTH >= 1, set by fhc-sub) never gets it.
 if [ "$DELEGATE" = "1" ] && [ "${FHC_DELEGATE_DEPTH:-0}" -ge 1 ] 2>/dev/null; then
   echo "fhc: --delegate ignored in a sub-session (FHC_DELEGATE_DEPTH=$FHC_DELEGATE_DEPTH)" >&2
   DELEGATE=0
+fi
+if [ "$STOCK" = "1" ]; then
+  IGNORED=""
+  if [ "$WANT_TRANSCRIPT" = "1" ]; then IGNORED="--transcript"; fi
+  if [ "$DELEGATE" = "1" ]; then IGNORED="${IGNORED:+$IGNORED and }--delegate"; fi
+  if [ -n "$IGNORED" ]; then echo "fhc: $IGNORED not supported with stock Claude Code; ignored" >&2; fi
+  WANT_TRANSCRIPT=0; DELEGATE=0
 fi
 # The API endpoint before fhc's own proxy (if any) starts: a sub-session goes there directly, not through this
 # session's proxy (whose transcript mode would take it for the main conversation). If a usage-logging proxy runs in front,
@@ -165,6 +189,7 @@ UPSTREAM=""
 if [ -n "$PROXY_PID" ]; then UPSTREAM="${ORIG_BASE_URL:--}"; fi   # "-" = no base URL
 SET_ARGS=(--here "$HERE" --out "$SETTINGS" --output-max "$OUTPUT_MAX" --sid-file "$SID_FILE"
           --proxy-meter "$PROXY_METER" --start-dir "$START_DIR" --user-settings "$USER_SETTINGS_JSON")
+if [ "$STOCK" = "1" ]; then SET_ARGS+=(--stock); fi
 if [ "$DELEGATE" = "1" ]; then
   SET_ARGS+=(--delegate --inherit "$INHERIT_JSON" --run-dir "$RUN_DIR" --upstream "$UPSTREAM")
 fi
@@ -197,15 +222,40 @@ if [ -n "$DONE_CMD" ]; then
   PROMPT_ARGS+=(--done "$DONE_CMD")
   if [ "$HEADLESS" = "1" ]; then PROMPT_ARGS+=(--headless); fi
 fi
+if [ "$STOCK" = "1" ]; then
+  # Stock Claude Code: its own prompt and tools; only the handoff and finish-check paragraphs are appended.
+  PROMPT_ARGS=(--stock "${PROMPT_ARGS[@]:1}")
+fi
 PROMPT="$(python3 "$HERE/hooks/build_prompt.py" "${PROMPT_ARGS[@]}")"
+SETUP_ARGS=(--system-prompt "$PROMPT" --tools "Bash")
+if [ "$STOCK" = "1" ]; then
+  SETUP_ARGS=()
+  if [ -n "$PROMPT" ]; then SETUP_ARGS=(--append-system-prompt "$PROMPT"); fi
+fi
 
-# Long Bash output: Claude Code's own limit (the full output is saved to a file; the model gets its path and a
-# preview), set to FreeHand's tool_output_max_chars default (or your settings' bashOutputMaxChars). Commands are
-# not rewritten, so Claude Code's permission checks see them exactly as the model wrote them.
-export BASH_MAX_OUTPUT_LENGTH="$OUTPUT_MAX"   # for Claude Code versions without the bashOutputMaxChars setting
+# FHC_OWN_ENV names the variables below that an fhc setup set when they were not set before, so that a stock
+# session started from inside an fhc session (fhc-sub, or fhc run by the model) does not inherit them.
+if [ "$STOCK" = "1" ]; then
+  for name in ${FHC_OWN_ENV:-}; do
+    case "$name" in BASH_MAX_OUTPUT_LENGTH|DISABLE_AUTO_COMPACT) unset "$name" ;; esac
+  done
+  unset FHC_OWN_ENV
+else
+  OWN_ENV="${FHC_OWN_ENV:-}"
+  # Long Bash output: Claude Code's own limit (the full output is saved to a file; the model gets its path and a
+  # preview), set to FreeHand's tool_output_max_chars default (or your settings' bashOutputMaxChars). Commands are
+  # not rewritten, so Claude Code's permission checks see them exactly as the model wrote them.
+  if [ -z "${BASH_MAX_OUTPUT_LENGTH+x}" ]; then OWN_ENV="$OWN_ENV BASH_MAX_OUTPUT_LENGTH"; fi
+  export BASH_MAX_OUTPUT_LENGTH="$OUTPUT_MAX"   # for Claude Code versions without the bashOutputMaxChars setting
 
-# FreeHand's default: no automatic compaction; the model manages its context. FHC_COMPACT=1 keeps Claude Code's.
-if [ "${FHC_COMPACT:-0}" != "1" ]; then export DISABLE_AUTO_COMPACT=1; fi
+  # FreeHand's default: no automatic compaction; the model manages its context. FHC_COMPACT=1 keeps Claude Code's.
+  if [ "${FHC_COMPACT:-0}" != "1" ]; then
+    if [ -z "${DISABLE_AUTO_COMPACT+x}" ]; then OWN_ENV="$OWN_ENV DISABLE_AUTO_COMPACT"; fi
+    export DISABLE_AUTO_COMPACT=1
+  fi
+  OWN_ENV="${OWN_ENV# }"
+  if [ -n "$OWN_ENV" ]; then export FHC_OWN_ENV="$OWN_ENV"; fi
+fi
 
 # FreeHand has no MCP tools. Claude Code's --tools does not remove MCP servers' tools (on one machine: 181 tools,
 # about 70K tokens re-sent on every request), so fhc loads none unless FHC_MCP=1. Servers you name with
@@ -228,7 +278,7 @@ if [ "${FHC_MCP:-0}" = "1" ]; then MCP_ARGS=(); fi
 
 run_claude() {   # run_claude ARGS... ; sets RC
   set +e
-  "${FHC_CLAUDE:-claude}" --system-prompt "$PROMPT" --tools "Bash" ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} --settings "$SETTINGS" "$@"
+  "${FHC_CLAUDE:-claude}" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} --settings "$SETTINGS" "$@"
   RC=$?
   set -e
 }
@@ -252,7 +302,7 @@ rm -f "$SID_FILE"
 # stop reaches it directly. The temp settings folder stays behind in $TMPDIR (a few KB).
 if [ "${FHC_PANEL:-0}" = "1" ] && [ -z "$PROXY_PID" ]; then
   trap - EXIT
-  exec "${FHC_CLAUDE:-claude}" --system-prompt "$PROMPT" --tools "Bash" ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} --settings "$SETTINGS" ${FIRST[@]+"${FIRST[@]}"}
+  exec "${FHC_CLAUDE:-claude}" ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} ${MCP_ARGS[@]+"${MCP_ARGS[@]}"} --settings "$SETTINGS" ${FIRST[@]+"${FIRST[@]}"}
 fi
 run_claude ${FIRST[@]+"${FIRST[@]}"}
 

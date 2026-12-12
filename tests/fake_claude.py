@@ -59,7 +59,8 @@ for group in settings.get("hooks", {}).get("SessionStart", []):
         subprocess.run(h["command"], shell=True, input=json.dumps({"session_id": sid}), text=True)
 rec = {"argv": argv, "stdin": stdin, "handoff_env": os.environ.get("FHC_HANDOFF"),
        "base_url": os.environ.get("ANTHROPIC_BASE_URL"), "settings": settings, "cwd": os.getcwd(),
-       "env": {k: v for k, v in os.environ.items() if k.startswith("FHC_")}}
+       "env": {k: v for k, v in os.environ.items()
+               if k.startswith("FHC_") or k in ("DISABLE_AUTO_COMPACT", "BASH_MAX_OUTPUT_LENGTH")}}
 if os.environ.get("FAKE_SLEEP"):
     time.sleep(float(os.environ["FAKE_SLEEP"]))
 if os.environ.get("FAKE_BASH"):

@@ -22,6 +22,9 @@ Every --settings (`--settings X` or `--settings=X`, a file path or inline JSON) 
 base and inherit lists and returned in order in "settings": Claude Code keeps only the last --settings, so fhc merges
 them with its own into the one --settings it passes (hooks/fhc_settings.py).
 
+parse() also returns "model": the value of the last --model passed to claude (None = none), which
+hooks/stock_models.py reads; it is not in the output below.
+
 Usage: fhc_args.py ARG...   Output, NUL-separated: transcript, done command ("" = none), done tries, headless,
 resuming, user's --session-id ("" = none), delegate, inherit args as a JSON list, user settings values as a JSON
 list, the index of "--" in the pass-through list (-1 = none), then a count and that many pass-through args, then a
@@ -63,7 +66,7 @@ def parse(argv, env=None):
     env = os.environ if env is None else env
     res = {"transcript": env.get("FHC_TRANSCRIPT") == "1", "delegate": env.get("FHC_DELEGATE") == "1",
            "inherit": [], "settings": [], "dashdash": -1, "done": "", "tries": 3, "headless": False,
-           "resuming": False, "session_id": "", "pass": [], "base": []}
+           "resuming": False, "session_id": "", "model": None, "pass": [], "base": []}
     passthrough, base = res["pass"], res["base"]
     i, n = 0, len(argv)
 
@@ -129,6 +132,8 @@ def parse(argv, env=None):
             res["headless"] = True
         if name in RESUMING:
             res["resuming"] = True
+        if name == "--model":                      # the last one counts, as in claude
+            res["model"] = a.partition("=")[2] if has_eq else (group[1] if len(group) > 1 else "")
         if name == "--session-id":
             res["session_id"] = a.partition("=")[2] if has_eq else (group[1] if len(group) > 1 else "")
         passthrough.extend(group)

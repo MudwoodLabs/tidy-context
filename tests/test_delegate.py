@@ -46,7 +46,8 @@ class Base(unittest.TestCase):
         self.log = os.path.join(self.tmp, "calls.jsonl")
 
     def env(self, **extra):
-        e = {k: v for k, v in os.environ.items() if not k.startswith(("FHC_", "FAKE_", "ANTHROPIC_BASE_URL"))}
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("FHC_", "FAKE_", "ANTHROPIC_BASE_URL"))
+             and k not in ("DISABLE_AUTO_COMPACT", "BASH_MAX_OUTPUT_LENGTH")}
         e.update({"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_LOG": self.log,
                   "XDG_CACHE_HOME": os.path.join(self.tmp, "cache"),
                   "CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "claude-config")})
@@ -487,7 +488,7 @@ class DelegateBoundaryTest(Base):
             self.assertEqual(s["permissions"], {"allow": ["Bash"], "deny": ["Bash(rm:*)"],
                                                 "defaultMode": "acceptEdits"})
             self.assertEqual(s["env"], {"A": "1"})
-            self.assertNotEqual(s["bashOutputMaxChars"], 1234)
+            self.assertNotEqual(s.get("bashOutputMaxChars"), 1234)   # the sub (haiku) is stock: none set
             self.assertIn("SessionStart", s["hooks"])
         self.assertNotIn("--permission-mode", sub["argv"])        # the mode comes from the same settings
         # the sub's SessionStart hook writes the sub's run dir, not the parent's

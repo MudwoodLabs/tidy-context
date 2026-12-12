@@ -49,6 +49,14 @@ fhc --transcript -p "task"           # FreeHand's editable transcript, through t
 fhc --done "make test" -p "fix the failing test"   # rerun until `make test` passes (3 runs of the check at most)
 ```
 
+**Sonnet and Haiku run stock Claude Code by default.** With `--model sonnet` or `--model haiku` (or a
+`claude-sonnet-*` / `claude-haiku-*` id) fhc runs Claude Code with its own system prompt and tools instead of the
+FreeHand setup, and says so in one line on stderr. It keeps your `--settings`, the session-id hook, the MCP
+stripping, `--done` and the headless handoff (their paragraphs go in with `--append-system-prompt`); `--transcript`
+and `--delegate` are ignored with a note. The list is `FHC_STOCK_MODELS` (default `"sonnet haiku"`); set
+`FHC_STOCK_MODELS=` (empty) to run every model in the FreeHand setup. Only an explicit `--model` counts: without
+one, fhc runs the FreeHand setup as before. Why: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand. That is one benchmark; Haiku was not tested there.
+
 ### In the VS Code chat panel (untested on a real VS Code)
 
 The Claude Code extension's `claudeCode.claudeProcessWrapper` setting chooses the program its chat panel starts.
@@ -164,6 +172,7 @@ Settings (environment variables):
 
 | variable | default | effect |
 |---|---|---|
+| `FHC_STOCK_MODELS` | `sonnet haiku` | models (spaces or commas) that run stock Claude Code instead of the FreeHand setup: no `--system-prompt`, no `--tools Bash`, no meter hook, no fhc Bash output cap (`BASH_MAX_OUTPUT_LENGTH`, `bashOutputMaxChars`), no `DISABLE_AUTO_COMPACT`. An alias (`haiku`, `sonnet`, `opus`) also matches `claude-*` ids of that family; a full `claude-*` id matches only itself; case is ignored. Read from an explicit `--model` only (the last one). Empty (`FHC_STOCK_MODELS=`) turns it off. Reason: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand (one benchmark; Haiku untested) |
 | `FHC_COMPACT=1` | off | keep Claude Code's automatic compaction (FreeHand's default is off) |
 | `FHC_MCP=1` | off | load your MCP servers' tools. Off by default (fhc passes `--strict-mcp-config`, plus `--no-chrome --disallowedTools "mcp__*"`, since some servers survive `--strict-mcp-config` (Chrome, the VS Code panel's, plugin servers). With `--mcp-config` only Chrome's tools are denied; `--chrome` keeps Chrome): FreeHand has none, and Claude Code's `--tools` does not remove them; on one machine they were 181 tools, about 70K tokens on every request (Claude Code's `/context`). Servers named with `--mcp-config` load either way |
 | `FHC_TRANSCRIPT=1` | off | same as `--transcript`: run the proxy with the editable transcript |
