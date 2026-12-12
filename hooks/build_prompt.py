@@ -14,7 +14,10 @@ CLAUDE.md, .claude/CLAUDE.md and CLAUDE.local.md from the working directory and 
 but not AGENTS.md. (An earlier note here, from a 2026-12-09 token count, said the project's CLAUDE.md was not loaded;
 adding it here then sent it twice.) So only the file Claude Code leaves out is added, the way FreeHand adds project
 files (docs/usage.md): each directory's AGENTS.md, from the filesystem root down to the working directory.
+With --stock (a model in FHC_STOCK_MODELS, hooks/stock_models.py) it prints only the handoff and finish-check
+paragraphs, which fhc passes with --append-system-prompt to stock Claude Code; empty output = nothing to append.
 Usage: build_prompt.py PROMPT_MD [TRANSCRIPT_PATH] [--delegate] [--handoff] [--done CMD] [--headless]
+       build_prompt.py --stock [--handoff] [--done CMD] [--headless]
   TRANSCRIPT_PATH  include the editable-transcript paragraph (proxy on); omitted = hook meter, no transcript
   --delegate       include the sub-session paragraph (fhc-sub)
   --handoff        include the handoff paragraph ($FHC_HANDOFF)
@@ -53,13 +56,24 @@ def candidates(d):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("prompt_md")
+    ap.add_argument("prompt_md", nargs="?")
     ap.add_argument("transcript", nargs="?")
     ap.add_argument("--delegate", action="store_true")
     ap.add_argument("--handoff", action="store_true")
     ap.add_argument("--done")
     ap.add_argument("--headless", action="store_true")
+    ap.add_argument("--stock", action="store_true")
     a = ap.parse_args()
+    if a.stock:
+        parts = []
+        if a.handoff:
+            parts.append(HANDOFF)
+        if a.done:
+            parts.append("# Finish check\n\n" + done_paragraph(a.done, a.headless))
+        print("\n\n".join(parts))
+        return
+    if not a.prompt_md:
+        ap.error("PROMPT_MD is required without --stock")
     prompt = open(a.prompt_md, encoding="utf-8").read()
     if a.transcript:
         section = open(os.path.join(os.path.dirname(os.path.abspath(a.prompt_md)), "prompt-transcript.md"),

@@ -33,8 +33,11 @@ The sub-session is stopped after FHC_SUB_TIMEOUT seconds (default 900): SIGTERM 
 to whatever is left of the group 5 s later (at once if nothing is). If fhc-sub itself gets SIGTERM, SIGINT or SIGHUP
 it stops the sub-session the same way.
 
-Prints the sub-session's result text on stdout, one line `[sub] model ... cost $... turns ...` on stderr, and
-appends a row to $FHC_RUN_DIR/sub-usage.jsonl. Cost is priced with harness_proxy.usage_cost(), as the meter does:
+A model listed in FHC_STOCK_MODELS (default sonnet and haiku; hooks/stock_models.py) makes the sub's fhc run stock
+Claude Code instead of the FreeHand setup; the row's "setup" field and the stderr line say which ("fhc" or "stock").
+
+Prints the sub-session's result text on stdout, one line `[sub] model ... cost $... turns ... setup ...` on stderr,
+and appends a row to $FHC_RUN_DIR/sub-usage.jsonl. Cost is priced with harness_proxy.usage_cost(), as the meter does:
 per API response from the sub-session's JSONL when Claude Code wrote one (cost_source "session-jsonl"), else from
 the result's per-model totals ("model-usage"; the long-context tier cannot be told apart there), else Claude
 Code's own total_cost_usd ("claude-total"). Exit status: the sub-session's, 124 on timeout, 2 on refusal.
@@ -54,6 +57,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(ROOT, "hooks"))
 from fhc_args import INHERIT, VALUE, VARIADIC  # noqa: E402
+from stock_models import is_stock  # noqa: E402
 
 FHC = os.path.join(ROOT, "fhc")
 ALIASES = {"haiku", "sonnet", "opus"}
@@ -341,6 +345,7 @@ def main():
     elif up:
         sub_env["ANTHROPIC_BASE_URL"] = up
 
+    setup = "stock" if is_stock(model, sub_env) else "fhc"
     cmd = [FHC, "-p", "--model", model, "--output-format", "json"] + inherit
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log_path = os.path.join(run_dir, f"sub-{stamp}-{os.getpid()}.log")
@@ -374,7 +379,7 @@ def main():
     turns = sum(r.get("num_turns") or 0 for r in results) if results else None
     totals = [r.get("total_cost_usd") for r in results if isinstance(r.get("total_cost_usd"), (int, float))]
     row = {
-        "t": round(t0, 3), "model": model, "models": sorted(model_usage), "parent_session": parent_session,
+        "t": round(t0, 3), "model": model, "setup": setup, "models": sorted(model_usage), "parent_session": parent_session,
         "session_id": last.get("session_id"), "session_ids": [r.get("session_id") for r in results],
         "usage": last.get("usage") if len(results) == 1 else [r.get("usage") for r in results],
         "model_usage": model_usage, "total_cost_usd": sum(totals) if totals else None,
@@ -390,7 +395,7 @@ def main():
     shown = ",".join(row["models"]) or model
     c = f"${cost:.4f}" if cost is not None else "unknown"
     print(f"[sub] model {shown} cost {c} turns {turns if turns is not None else '?'} time {seconds:.0f}s"
-          + (f" (priced from {source})" if source else ""), file=sys.stderr)
+          f" setup {setup}" + (f" (priced from {source})" if source else ""), file=sys.stderr)
     if timed_out:
         print(f"fhc-sub: the sub-session did not finish within {timeout:g} s and was stopped (log: {log_path})",
               file=sys.stderr)

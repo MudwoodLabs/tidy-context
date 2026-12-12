@@ -30,7 +30,8 @@ class LauncherTest(unittest.TestCase):
     def fhc(self, *args, **env):
         # Clean env: a test run from inside an fhc session inherits ANTHROPIC_BASE_URL (the outer proxy) etc.
         e = {k: v for k, v in os.environ.items()
-             if not k.startswith(("FHC_", "FAKE_")) and k not in ("ANTHROPIC_BASE_URL", "DISABLE_AUTO_COMPACT")}
+             if not k.startswith(("FHC_", "FAKE_")) and k not in ("ANTHROPIC_BASE_URL", "DISABLE_AUTO_COMPACT",
+                                                                         "BASH_MAX_OUTPUT_LENGTH")}
         e.update({"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_LOG": self.log,
                   "XDG_CACHE_HOME": os.path.join(self.tmp, "cache")}, **env)
         p = subprocess.run([FHC, *args], cwd=self.work, env=e, capture_output=True, text=True,
@@ -40,7 +41,7 @@ class LauncherTest(unittest.TestCase):
         return p, calls, os.path.join(self.tmp, "cache", "fhc", "runs", runs[0])
 
     def test_default_no_proxy_hook_meter(self):
-        p, calls, _ = self.fhc("-p", "task", "--model", "haiku", "--allowedTools", "Bash")
+        p, calls, _ = self.fhc("-p", "task", "--model", "haiku", "--allowedTools", "Bash", FHC_STOCK_MODELS="")
         self.assertEqual(p.returncode, 0, p.stderr)
         (c,) = calls
         self.assertFalse((c["base_url"] or "").startswith("http://127.0.0.1"))
@@ -56,7 +57,8 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(argv[4:8], ["--strict-mcp-config", "--no-chrome", "--disallowedTools", "mcp__*"])
 
     def test_interactive_has_no_handoff(self):
-        _, calls, _ = self.fhc("--model", "haiku")
+        _, calls, _ = self.fhc("--model", "haiku", FHC_STOCK_MODELS="")
+        self.assertEqual(calls[0]["argv"][0], "--system-prompt")
         self.assertNotIn("FHC_HANDOFF", calls[0]["argv"][1])
         self.assertIsNone(calls[0]["handoff_env"])
 
@@ -142,7 +144,7 @@ class LauncherTest(unittest.TestCase):
         inline = json.dumps({"permissions": {"allow": ["Read", "Bash"], "defaultMode": "bypassPermissions"},
                              "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]}})
         p, calls, run = self.fhc("-p", "task", "--settings=" + inline, "--model", "haiku", "--settings", user_file,
-                                 FHC_SNAPSHOT="1")
+                                 FHC_SNAPSHOT="1", FHC_STOCK_MODELS="")
         self.assertEqual(p.returncode, 0, p.stderr)
         (c,) = calls
         self.assertEqual(c["argv"].count("--settings"), 1)

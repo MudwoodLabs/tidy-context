@@ -24,8 +24,9 @@ FHC_DELEGATE_ANYWAY=1: fhc-sub is no security boundary, and within one user acco
 can, with enough effort, give a sub-session anything the account allows.
 
 Usage: fhc_settings.py --here DIR --out FILE --output-max N --sid-file FILE --proxy-meter 0|1 --start-dir DIR
-                       --user-settings JSON_LIST [--delegate --inherit JSON_LIST --run-dir DIR --upstream URL|-|""]
-Prints, NUL-separated: the effective bashOutputMaxChars, the delegate file ("" = none), the token ("" = none).
+                       --user-settings JSON_LIST [--stock] [--delegate --inherit JSON_LIST --run-dir DIR --upstream URL|-|""]
+--stock (a model in FHC_STOCK_MODELS): fhc's part has no meter hook and no bashOutputMaxChars.
+Prints, NUL-separated: the effective bashOutputMaxChars ("" = none, stock only), the delegate file ("" = none), the token ("" = none).
 """
 import argparse
 import json
@@ -99,12 +100,13 @@ def merge_with_fhc(user, fhc):
     return out
 
 
-def fhc_own(here, limit, sid_file, proxy_meter):
+def fhc_own(here, limit, sid_file, proxy_meter, stock=False):
+    """fhc's own settings. stock (a model in FHC_STOCK_MODELS): no meter hook and no bashOutputMaxChars."""
     def cmd(rel, *args):
         return " ".join(["python3", json.dumps(here + "/" + rel)] + [json.dumps(a) for a in args])
     hooks = {"SessionStart": [{"hooks": [{"type": "command", "command": cmd("hooks/session_start.py", sid_file),
                                           "timeout": 10}]}]}
-    if not proxy_meter:  # the proxy writes its own meter line; one meter only
+    if not proxy_meter and not stock:  # the proxy writes its own meter line; one meter only
         hooks["PostToolUse"] = [{"matcher": "*", "hooks": [{"type": "command", "command": cmd("hooks/meter.py"),
                                                            "timeout": 10}]}]
     # Undo snapshots at the start and end of each turn (hooks/snapshot.py): opt-in with FHC_SNAPSHOT=1 while
@@ -113,9 +115,10 @@ def fhc_own(here, limit, sid_file, proxy_meter):
         snap = [{"hooks": [{"type": "command", "command": cmd("hooks/snapshot.py"), "timeout": 60}]}]
         hooks["UserPromptSubmit"] = snap
         hooks["Stop"] = snap
-    return {"bashOutputMaxChars": limit,
-            "statusLine": {"type": "command", "command": cmd("statusline/statusline.py")},
-            "hooks": hooks}
+    own = {"statusLine": {"type": "command", "command": cmd("statusline/statusline.py")}, "hooks": hooks}
+    if not stock:
+        own["bashOutputMaxChars"] = limit
+    return own
 
 
 # ---------------------------------------------------------------- --delegate: is the parent's Bash restricted?
@@ -259,6 +262,7 @@ def main(argv=None):
     ap.add_argument("--start-dir", required=True)
     ap.add_argument("--user-settings", default="[]")
     ap.add_argument("--delegate", action="store_true")
+    ap.add_argument("--stock", action="store_true")
     ap.add_argument("--inherit", default="[]")
     ap.add_argument("--run-dir", default="")
     ap.add_argument("--upstream", default="")
@@ -269,9 +273,11 @@ def main(argv=None):
         if user.get("disableAllHooks") is True:
             print("fhc: your --settings sets disableAllHooks, which also turns off fhc's own hooks: no meter line, "
                   "no session-id record, and no undo snapshots even with FHC_SNAPSHOT=1.", file=sys.stderr)
-        final = merge_with_fhc(user, fhc_own(a.here, a.output_max, a.sid_file, a.proxy_meter == "1"))
+        final = merge_with_fhc(user, fhc_own(a.here, a.output_max, a.sid_file, a.proxy_meter == "1", a.stock))
         limit = final.get("bashOutputMaxChars")
-        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        if a.stock and limit is None:
+            limit = ""                         # stock Claude Code: fhc sets no output limit
+        elif not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise SettingsError(f"bashOutputMaxChars must be a positive whole number, not {limit!r}")
         dfile = token = ""
         if a.delegate:
