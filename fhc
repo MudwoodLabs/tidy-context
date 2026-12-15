@@ -55,6 +55,12 @@
 #                             was not tested. An internal benchmark showed no significant difference for Haiku,
 #                             which costs less under fhc, so Haiku stays on fhc.
 # Per-run files (session ids, check and handoff logs, transcript.json, proxy.log) are in ~/.cache/fhc/runs/.
+
+# The whole script is one { ... } block, so bash reads all of it before running any of it. Bash otherwise reads a
+# script as it goes, so rewriting this file in place during a run (an editor or cp over the clone; git pull
+# writes a new file and is safe) made the code after the first claude exit parse from the new bytes at the old
+# offset: "line 327: syntax error near unexpected token `('", exit 2.
+{
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 START_DIR="$(pwd)"
@@ -375,3 +381,4 @@ while :; do
   run_claude ${BASE[@]+"${BASE[@]}"} --resume "$SID" < "$MSG"
 done
 exit "$FINAL"
+}
