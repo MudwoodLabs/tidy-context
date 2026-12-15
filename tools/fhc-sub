@@ -33,7 +33,7 @@ The sub-session is stopped after FHC_SUB_TIMEOUT seconds (default 900): SIGTERM 
 to whatever is left of the group 5 s later (at once if nothing is). If fhc-sub itself gets SIGTERM, SIGINT or SIGHUP
 it stops the sub-session the same way.
 
-A model listed in FHC_STOCK_MODELS (default sonnet and haiku; hooks/stock_models.py) makes the sub's fhc run stock
+A model listed in FHC_STOCK_MODELS (default sonnet; hooks/stock_models.py) makes the sub's fhc run stock
 Claude Code instead of the FreeHand setup; the row's "setup" field and the stderr line say which ("fhc" or "stock").
 
 Prints the sub-session's result text on stdout, one line `[sub] model ... cost $... turns ... setup ...` on stderr,

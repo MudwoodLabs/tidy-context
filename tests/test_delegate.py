@@ -488,7 +488,7 @@ class DelegateBoundaryTest(Base):
             self.assertEqual(s["permissions"], {"allow": ["Bash"], "deny": ["Bash(rm:*)"],
                                                 "defaultMode": "acceptEdits"})
             self.assertEqual(s["env"], {"A": "1"})
-            self.assertNotEqual(s.get("bashOutputMaxChars"), 1234)   # the sub (haiku) is stock: none set
+            self.assertNotEqual(s.get("bashOutputMaxChars"), 1234)   # the dropped inline value does not reach the sub
             self.assertIn("SessionStart", s["hooks"])
         self.assertNotIn("--permission-mode", sub["argv"])        # the mode comes from the same settings
         # the sub's SessionStart hook writes the sub's run dir, not the parent's
