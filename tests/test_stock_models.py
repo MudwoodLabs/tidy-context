@@ -19,8 +19,8 @@ FHC_SETUP_ONLY = ("--system-prompt", "--tools")
 
 class MatcherTest(unittest.TestCase):
     def test_entries(self):
-        self.assertEqual(entries(None), ["sonnet", "haiku"])
-        self.assertEqual(DEFAULT, "sonnet haiku")
+        self.assertEqual(entries(None), ["sonnet"])
+        self.assertEqual(DEFAULT, "sonnet")
         self.assertEqual(entries(""), [])
         self.assertEqual(entries("  ,, "), [])
         self.assertEqual(entries("Opus, claude-sonnet-5-5  haiku"), ["opus", "claude-sonnet-5-5", "haiku"])
@@ -50,8 +50,9 @@ class MatcherTest(unittest.TestCase):
     def test_is_stock(self):
         unset = {}
         self.assertTrue(is_stock("sonnet", unset))
-        self.assertTrue(is_stock("haiku", unset))
-        self.assertTrue(is_stock("claude-haiku-5-5", unset))
+        self.assertTrue(is_stock("claude-sonnet-5-5", unset))
+        self.assertFalse(is_stock("haiku", unset))
+        self.assertFalse(is_stock("claude-haiku-5-5", unset))
         self.assertFalse(is_stock("opus", unset))
         self.assertFalse(is_stock("claude-opus-5-5", unset))
         self.assertFalse(is_stock(None, unset))
@@ -62,6 +63,9 @@ class MatcherTest(unittest.TestCase):
         self.assertTrue(is_stock("claude-opus-5-5", {"FHC_STOCK_MODELS": "opus"}))
         self.assertFalse(is_stock("sonnet", {"FHC_STOCK_MODELS": "opus"}))
         self.assertTrue(is_stock("sonnet", {"FHC_STOCK_MODELS": "opus,sonnet"}))
+        self.assertTrue(is_stock("haiku", {"FHC_STOCK_MODELS": "haiku"}))
+        self.assertTrue(is_stock("claude-haiku-5-5", {"FHC_STOCK_MODELS": "haiku"}))
+        self.assertFalse(is_stock("sonnet", {"FHC_STOCK_MODELS": "haiku"}))
 
 
 class StockLauncherTest(unittest.TestCase):
@@ -135,11 +139,11 @@ class StockLauncherTest(unittest.TestCase):
         self.assertIsNone(c["handoff_env"])
 
     def test_equals_form_and_last_model_counts(self):
-        p, calls, _ = self.fhc("-p", "task", "--model=haiku")
+        p, calls, _ = self.fhc("-p", "task", "--model=haiku", FHC_STOCK_MODELS="haiku")
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assert_stock_setup(calls[-1])
         self.assertIn("model haiku", p.stderr)
-        p, calls, _ = self.fhc("-p", "task", "--model", "haiku", "--model", "opus")
+        p, calls, _ = self.fhc("-p", "task", "--model", "sonnet", "--model", "opus")
         self.assert_fhc_setup(calls[-1])
         p, calls, _ = self.fhc("-p", "task", "--model", "opus", "--model=claude-sonnet-5-5")
         self.assert_stock_setup(calls[-1])
@@ -153,6 +157,21 @@ class StockLauncherTest(unittest.TestCase):
                 self.assert_fhc_setup(calls[-1])
                 self.assertNotIn("FHC_STOCK_MODELS", p.stderr)
                 self.assertNotIn("stock", p.stderr)
+
+    def test_default_routes_sonnet_only(self):
+        # FHC_STOCK_MODELS unset (fhc() strips FHC_* from the environment): haiku runs the FreeHand setup
+        for model in ("haiku", "claude-haiku-5-5"):
+            with self.subTest(model=model):
+                p, calls, _ = self.fhc("-p", "task", "--model", model)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assert_fhc_setup(calls[-1])
+                self.assertNotIn("stock", p.stderr)
+        for model in ("sonnet", "claude-sonnet-5-5"):
+            with self.subTest(model=model):
+                p, calls, _ = self.fhc("-p", "task", "--model", model)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assert_stock_setup(calls[-1])
+                self.assertIn("model " + model, p.stderr)
 
     def test_model_inside_prompt_text_is_not_read(self):
         p, calls, _ = self.fhc("-p", "--model", "opus", "--", "--model", "sonnet")
@@ -210,7 +229,8 @@ class StockLauncherTest(unittest.TestCase):
 
 class SubSetupTest(Base):
     def test_row_and_line_have_setup(self):
-        for model, env, want in (("haiku", {}, "stock"), ("opus", {}, "fhc"), ("sonnet", {"FHC_STOCK_MODELS": ""}, "fhc"),
+        for model, env, want in (("haiku", {}, "fhc"), ("haiku", {"FHC_STOCK_MODELS": "haiku"}, "stock"),
+                                 ("sonnet", {}, "stock"), ("opus", {}, "fhc"), ("sonnet", {"FHC_STOCK_MODELS": ""}, "fhc"),
                                  ("claude-sonnet-5-5", {}, "stock")):
             with self.subTest(model=model, env=env):
                 p = self.sub("--model", model, "t", **env)

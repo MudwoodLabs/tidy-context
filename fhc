@@ -45,14 +45,15 @@
 #   FHC_DELEGATE=1            same as --delegate
 #   FHC_SUB_TIMEOUT=900       with --delegate: seconds before fhc-sub stops a sub-session
 #   FHC_DELEGATE_ANYWAY=1     with --delegate: start even though the session's Bash is restricted
-#   FHC_STOCK_MODELS="sonnet haiku"  models (spaces or commas) that run stock Claude Code instead: an explicit
+#   FHC_STOCK_MODELS="sonnet" models (spaces or commas) that run stock Claude Code instead: an explicit
 #                             --model (the last one) matching an entry (hooks/stock_models.py) drops --system-prompt,
 #                             --tools Bash, the meter hook, fhc's output cap and DISABLE_AUTO_COMPACT; --settings, the
 #                             session-id hook, MCP stripping, --done and handoff stay (their paragraphs go in with
 #                             --append-system-prompt); --transcript and --delegate are ignored. Empty = off. Why:
 #                             FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Sonnet 5.5 at
 #                             41.6% on Terminal-Bench 4 in Claude Code vs 34.9% in FreeHand: one benchmark; Haiku
-#                             was not tested.
+#                             was not tested. An internal benchmark showed no significant difference for Haiku,
+#                             which costs less under fhc, so Haiku stays on fhc.
 # Per-run files (session ids, check and handoff logs, transcript.json, proxy.log) are in ~/.cache/fhc/runs/.
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
@@ -104,7 +105,7 @@ unset FHC_PROXY_URL FHC_PROXY_UPSTREAM
 
 export FHC_RUN_DIR="$RUN_DIR"   # fhc-sub writes sub-usage.jsonl here; the meter reads it
 
-# Stock setup: a --model named in FHC_STOCK_MODELS (default "sonnet haiku"; empty = off) runs stock Claude Code
+# Stock setup: a --model named in FHC_STOCK_MODELS (default "sonnet"; empty = off) runs stock Claude Code
 # (hooks/stock_models.py). Decided only from an explicit --model passed to claude (the last one counts).
 STOCK_MODEL="$(python3 "$HERE/hooks/stock_models.py" "$@")" || exit 2
 STOCK=0
