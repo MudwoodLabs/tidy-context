@@ -8,6 +8,8 @@ a `[harness]` meter line after every tool call, no automatic compaction, long ou
 and a status line. Optional: FreeHand's editable transcript (`--transcript`, through a local proxy), a finish
 check that sends the model back to work when it fails (`--done`), and handoff to a fresh context (headless). It is **not** FreeHand: it is Claude Code, so it runs on whatever
 Claude Code is signed in with, including a Claude subscription, and keeps Claude Code's permission prompts.
+With `--model sonnet`, fhc runs stock Claude Code instead (see
+[Use in any project](#use-in-any-project); `FHC_STOCK_MODELS=` turns that off).
 
 ## Install (once per machine)
 
@@ -49,12 +51,18 @@ fhc --transcript -p "task"           # FreeHand's editable transcript, through t
 fhc --done "make test" -p "fix the failing test"   # rerun until `make test` passes (3 runs of the check at most)
 ```
 
-**Sonnet runs stock Claude Code by default.** With `--model sonnet` (or a `claude-sonnet-*` id) fhc runs Claude Code with its own system prompt and tools instead of the
-FreeHand setup, and says so in one line on stderr. It keeps your `--settings`, the session-id hook, the MCP
-stripping, `--done` and the headless handoff (their paragraphs go in with `--append-system-prompt`); `--transcript`
-and `--delegate` are ignored with a note. The list is `FHC_STOCK_MODELS` (default `"sonnet"`); set
+**Sonnet runs stock Claude Code by default.** With `--model sonnet` (or a `claude-sonnet-*` id) fhc runs Claude
+Code with its own system prompt and tools instead of the FreeHand setup, and says so in one line on stderr. It keeps
+your `--settings`, the status line, the session-id hook, undo snapshots (with `FHC_SNAPSHOT=1`), the MCP stripping,
+`--done` and the headless handoff (their paragraphs go in with `--append-system-prompt`); `--transcript` and
+`--delegate` are ignored with a note. The list is `FHC_STOCK_MODELS` (default `"sonnet"`); set
 `FHC_STOCK_MODELS=` (empty) to run every model in the FreeHand setup. Haiku, Opus and a run without `--model` use
-the FreeHand setup. Why: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand. That is one benchmark, and Haiku was not tested there. On an internal benchmark Sonnet also passed more often under stock Claude Code, while Haiku showed no significant difference and costs less under fhc, so Haiku stays on fhc.
+the FreeHand setup. Only an explicit `--model` counts: a model chosen in settings, by `ANTHROPIC_MODEL` or with
+`/model` is not checked. Why: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet
+5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand, and says a smaller model's first-party
+harness "may serve you better". That is one benchmark, and Haiku was not tested there; other baselines are in the
+[FreeHand paper](https://arxiv.org/abs/2612.02442). On an internal benchmark Sonnet also passed more often under
+stock Claude Code, while Haiku showed no significant difference and costs less under fhc, so Haiku stays on fhc.
 
 ### In the VS Code chat panel (untested on a real VS Code)
 
@@ -71,7 +79,8 @@ session (no handoff, no finish-check loop). Each launch is logged to `~/.cache/f
 (arguments only). To go back to plain Claude Code, delete the setting, or start VS Code with `FHC_VSCODE_OFF=1`.
 Checked here only by imitating the panel's launch (stream-json on stdin, `--print`, the extension's own
 `--system-prompt`/`--tools`): the session had only Bash and printed the meter line. Not checked: the real
-extension, its permission prompts, `/` commands and history list.
+extension, its permission prompts, `/` commands and history list, and whether the panel passes `--model` (if it
+passes a Sonnet model, the panel runs stock Claude Code, as above).
 
 fhc's own flags (`--transcript`, `--done CMD`, `--done-tries N`, `--delegate`) are removed before the rest goes to
 `claude` unchanged. They may appear anywhere before a `--`; fhc's own `--session-id` is also put before a `--`.
@@ -126,11 +135,15 @@ run; past that the note is kept but not started. Interactive sessions get neithe
 ### Sub-sessions: `--delegate` (opt-in)
 
 fhc has no Agent tool, so the model cannot hand work to another model. `fhc --delegate` (or `FHC_DELEGATE=1`)
-adds three sentences of facts to the prompt (`prompt-delegate.md`): the model can run
+adds four sentences of facts to the prompt (`prompt-delegate.md`): the model can run
 `fhc-sub --model haiku|sonnet|opus "task"` (task as arguments or on stdin), the sub-session starts with no context,
 works in the same project directory with the session's permission flags and settings (not a sandbox: running
 `fhc-sub` is equivalent to running claude), prints its final answer, and pays for its own system prompt. Nothing says
-when to use which model. fhc puts `tools/` on the session's `PATH`, so there is nothing to install.
+when to use which model. fhc puts `tools/` on the session's `PATH`, so there is nothing to install. A sub-session
+whose model is in `FHC_STOCK_MODELS` (by default `sonnet`) runs stock Claude Code, with its own prompt
+and tools (Read, Edit, Write and the rest, under the same permission flags and settings), not the FreeHand setup;
+the fourth sentence of the prompt says so. `FHC_STOCK_MODELS=` keeps every sub in the FreeHand setup. A parent
+session that itself runs stock ignores `--delegate`.
 
 - **Not a security boundary.** Allowing the model to run fhc-sub is equivalent to allowing it to run claude: a
   determined model can give a sub-session any permissions your account allows. Use `--delegate` only when the
@@ -159,8 +172,8 @@ when to use which model. fhc puts `tools/` on the session's `PATH`, so there is 
 - The sub runs in the parent's starting directory with `FHC_SNAPSHOT=0`, no `--transcript`, and the API base URL
   the parent had before its own proxy (so a usage-logging proxy in front counts sub calls). It is stopped after `FHC_SUB_TIMEOUT` seconds (default 900): SIGTERM
   to its process group, then SIGKILL to whatever is left of the group after 5 s (a child that ignores SIGTERM too).
-- Output: the result text on stdout, `[sub] model … cost $… turns … time …` on stderr, and a row in
-  `<run dir>/sub-usage.jsonl` (model, usage, Claude Code's `total_cost_usd`, `cost_usd` priced with the meter's
+- Output: the result text on stdout, `[sub] model … cost $… turns … time … setup fhc|stock` on stderr, and a row in
+  `<run dir>/sub-usage.jsonl` (model, `setup`, usage, Claude Code's `total_cost_usd`, `cost_usd` priced with the meter's
   `usage_cost()` from the sub's session JSONL, `cost_source`, turns, duration, session ids). The meter line adds
   `| subs N $S, total $T`.
 - Limits: the model's Bash call has Claude Code's own timeout (2 minutes unless the model asks for more), which
@@ -172,7 +185,7 @@ Settings (environment variables):
 | variable | default | effect |
 |---|---|---|
 | `FHC_STOCK_MODELS` | `sonnet` | models (spaces or commas) that run stock Claude Code instead of the FreeHand setup: no `--system-prompt`, no `--tools Bash`, no meter hook, no fhc Bash output cap (`BASH_MAX_OUTPUT_LENGTH`, `bashOutputMaxChars`), no `DISABLE_AUTO_COMPACT`. An alias (`haiku`, `sonnet`, `opus`) also matches `claude-*` ids of that family; a full `claude-*` id matches only itself; case is ignored. Read from an explicit `--model` only (the last one). Empty (`FHC_STOCK_MODELS=`) turns it off. Reason: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand (one benchmark; Haiku untested there); an internal benchmark showed no significant difference for Haiku, which costs less under fhc |
-| `FHC_COMPACT=1` | off | keep Claude Code's automatic compaction (FreeHand's default is off) |
+| `FHC_COMPACT=1` | off | keep Claude Code's automatic compaction (FreeHand's default is off). FreeHand setup only: stock models keep compaction anyway |
 | `FHC_MCP=1` | off | load your MCP servers' tools. Off by default (fhc passes `--strict-mcp-config`, plus `--no-chrome --disallowedTools "mcp__*"`, since some servers survive `--strict-mcp-config` (Chrome, the VS Code panel's, plugin servers). With `--mcp-config` only Chrome's tools are denied; `--chrome` keeps Chrome): FreeHand has none, and Claude Code's `--tools` does not remove them; on one machine they were 181 tools, about 70K tokens on every request (Claude Code's `/context`). Servers named with `--mcp-config` load either way |
 | `FHC_TRANSCRIPT=1` | off | same as `--transcript`: run the proxy with the editable transcript |
 | `FHC_NO_PROXY=1` | off | never start the proxy, even for `--transcript` or `FHC_USAGE_LOG` (no proxy is already the default) |
@@ -180,7 +193,7 @@ Settings (environment variables):
 | `FHC_MAX_HANDOFFS=N` | 5 | cap on handoffs in one fhc run (a whole number; anything else: exit 2) |
 | `FHC_TRIM_BUDGET=N` | off | with `--transcript`: also shorten old long tool results once tool output passes N chars (a whole number, else exit 2) |
 | `FHC_TRIM_NUDGE_TOKENS=N` | 150000 | with `--transcript`: past N tokens of context, the meter line asks the model to shorten old tool output in its transcript; `0` turns it off (not in FreeHand; a whole number, else exit 2) |
-| `FHC_OUTPUT_MAX_CHARS` | 40000 | cap on one Bash call's output (Claude Code saves the rest to a file and gives the model its path); a whole number ≥ 1, else exit 2; a `bashOutputMaxChars` in your `--settings` wins |
+| `FHC_OUTPUT_MAX_CHARS` | 40000 | FreeHand setup only: cap on one Bash call's output (Claude Code saves the rest to a file and gives the model its path); a whole number ≥ 1, else exit 2; a `bashOutputMaxChars` in your `--settings` wins |
 | `FHC_DELEGATE=1` | off | same as `--delegate` |
 | `FHC_SUB_TIMEOUT` | 900 | with `--delegate`: seconds before `fhc-sub` stops a sub-session |
 | `FHC_DELEGATE_ANYWAY=1` | off | with `--delegate`: start even though the session's Bash is restricted (see above) |
@@ -189,11 +202,12 @@ Settings (environment variables):
 
 | piece | file | what it does |
 |---|---|---|
-| launcher | `fhc` | builds the prompt and settings, runs `claude --system-prompt … --tools Bash --settings …`, then the finish check and handoff loop |
+| launcher | `fhc` | builds the prompt and settings, runs `claude --system-prompt … --tools Bash --settings …` (stock models: `claude --append-system-prompt … --settings …`), then the finish check and handoff loop |
+| stock models | `hooks/stock_models.py` | decides from an explicit `--model` whether this run uses stock Claude Code (`FHC_STOCK_MODELS`) |
 | arguments | `hooks/fhc_args.py` | takes fhc's flags and your `--settings` out; finds the prompt words and session flags to drop for a follow-up run |
 | settings | `hooks/fhc_settings.py` | merges your `--settings` with fhc's into one file; with `--delegate` the Bash check and the delegate file |
 | prompt | `prompt.md`, `prompt-transcript.md`, `hooks/build_prompt.py` | FreeHand's prompt (MIT); the transcript paragraph only with `--transcript`; handoff and finish-check paragraphs; the project's instructions |
-| meter | `hooks/meter.py` | PostToolUse hook: the `[harness]` line from the session's own JSONL (default) |
+| meter | `hooks/meter.py` | PostToolUse hook: the `[harness]` line from the session's own JSONL (default); not registered for stock models |
 | session id | `hooks/session_start.py` | SessionStart hook: records the session id for `--done` resumes |
 | harness proxy | `hooks/harness_proxy.py` | only with `--transcript` (or `FHC_USAGE_LOG`): localhost proxy set as `ANTHROPIC_BASE_URL`; see below |
 | status line | `statusline/statusline.py` | model, context %, time, API-equivalent cost, 5-hour and 7-day usage |
@@ -263,7 +277,9 @@ Claude Code also sends requests FreeHand never has to handle, because FreeHand o
   proxy, owns the history.
 - The budget trim (`FHC_TRIM_BUDGET`) is off by default, as in FreeHand.
 
-Tests: `python3 -m unittest discover -s tests` (they drive the proxy's real HTTP handler against a fake upstream).
+Tests: `python3 -m unittest discover -s tests` (among them, the proxy tests drive its real HTTP handler against a
+fake upstream; `tests/test_stock_models.py` covers the stock routing).
+CI runs them on every PR and every push to main, on Linux and macOS (`.github/workflows/test.yml`).
 
 ## Proof of a fix (`tools/fhc-prove`)
 
@@ -293,7 +309,7 @@ The benchmark harness and raw results are not part of this release. Numbers will
   with your sign-in. Anthropic's documents neither allow nor forbid that explicitly (checked 2026-12-08); it is a
   grey area, which is why it is off by default. An Anthropic API key (`ANTHROPIC_API_KEY`) avoids the question.
   In 5 benchmark pairs the model never edited its transcript.
-- Without the proxy, compaction is still off by default; on a long session add `FHC_COMPACT=1` or use handoff.
+- In the FreeHand setup (not models in `FHC_STOCK_MODELS`), compaction is off by default even without the proxy; on a long session add `FHC_COMPACT=1` or use handoff.
 - Claude Code records the system prompt on a session's first request and reuses it on resume
   (`--system-prompt-snapshot`, on by default), so `fhc -c --done CMD` on a session started without `--done` does
   not show the finish-check paragraph; the failure message still tells the model what failed.
@@ -302,15 +318,16 @@ The benchmark harness and raw results are not part of this release. Numbers will
 - A follow-up run (resume or handoff) drops the prompt words fhc finds among your arguments. It reads flags the
   way Claude Code 2.1.340's parser does (`hooks/fhc_args.py` lists which flags take values); a flag added in a later
   Claude Code version that takes a value would be read as a flag without one.
-- Long output uses Claude Code's own limit. Past 40,000 characters the model sees only a short preview of the
+- FreeHand setup: long output uses Claude Code's own limit. Past 40,000 characters the model sees only a short preview of the
   start (about 2,000 characters in a test run) and the path of a file with all of it; FreeHand keeps 40,000
   characters, head and tail. An earlier version rewrote commands to cut the middle, but Claude Code's permission
   check then refused every command that was not pre-allowed.
-- Given up compared with stock Claude Code: the default prompt's guidance, the dedicated Read/Edit/Grep/Write
+- Given up in the FreeHand setup, compared with stock Claude Code: the default prompt's guidance, the dedicated Read/Edit/Grep/Write
   tools, subagents, web tools and MCP tools.
 
 ## Provenance and licence
 
-`prompt.md` is adapted from FreeHand's `src/freehand/prompt.md` (commit `67dfee3`), and the meter's price table from
+FreeHand: [github.com/microsoft/FreeHand](https://github.com/microsoft/FreeHand); paper:
+[arXiv 2612.02442](https://arxiv.org/abs/2612.02442). `prompt.md` is adapted from FreeHand's `src/freehand/prompt.md` (commit `67dfee3`), and the meter's price table from
 its `src/freehand/runtime/agent.py`. FreeHand is MIT-licensed, Copyright (c) Microsoft Corporation; its licence is
 in `LICENSE-freehand`. The rest is MIT, Copyright (c) 2026 Mudwood Labs (`LICENSE`).
