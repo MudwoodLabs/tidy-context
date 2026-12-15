@@ -19,6 +19,9 @@
 #                         Not a security boundary: allowing fhc-sub is equivalent to allowing claude, so fhc refuses
 #                         --delegate when the session's Bash is restricted (unless FHC_DELEGATE_ANYWAY=1).
 #
+# Only the newest model of each family runs: an older claude-* id given with --model (claude-fable-5-1) is swapped
+# for the newest (claude-fable-5-2) with a one-line note on stderr (hooks/newest_models.py, via hooks/fhc_args.py).
+#
 # Your own --settings (file or inline JSON; as in Claude Code only the last one counts) is merged with fhc's into the
 # one --settings fhc passes: your keys win, fhc's hooks are added to yours (hooks/fhc_settings.py).
 #

@@ -51,6 +51,14 @@ fhc --transcript -p "task"           # FreeHand's editable transcript, through t
 fhc --done "make test" -p "fix the failing test"   # rerun until `make test` passes (3 runs of the check at most)
 ```
 
+**Only the newest model of each family runs.** An older `claude-*` id is swapped for the newest one of its family,
+with one line on stderr: `--model claude-fable-5-1` runs `claude-fable-5-2`, `--model claude-sonnet-5` runs
+`claude-sonnet-5-5` (a `[1m]` suffix is kept). The newest ids are listed in `hooks/newest_models.py` (from
+Anthropic's models overview, read 2026-12-15). Aliases (`fable`, `opus`, `sonnet`, `haiku`) pass through unchanged:
+on the Anthropic API Claude Code already resolves them to the newest model. Bedrock ids (`anthropic.claude-…`) are
+not rewritten, and as with stock routing only an explicit `--model` is seen, not
+`--fallback-model`, a model from settings, `ANTHROPIC_MODEL` or `/model`. `fhc-sub --model` swaps the same way.
+
 **Sonnet runs stock Claude Code by default.** With `--model sonnet` (or a `claude-sonnet-*` id) fhc runs Claude
 Code with its own system prompt and tools instead of the FreeHand setup, and says so in one line on stderr. It keeps
 your `--settings`, the status line, the session-id hook, undo snapshots (with `FHC_SNAPSHOT=1`), the MCP stripping,
@@ -203,6 +211,7 @@ Settings (environment variables):
 | piece | file | what it does |
 |---|---|---|
 | launcher | `fhc` | builds the prompt and settings, runs `claude --system-prompt … --tools Bash --settings …` (stock models: `claude --append-system-prompt … --settings …`), then the finish check and handoff loop |
+| newest models | `hooks/newest_models.py` | the newest model id of each family; an older `--model` id is swapped for it (fhc and fhc-sub) |
 | stock models | `hooks/stock_models.py` | decides from an explicit `--model` whether this run uses stock Claude Code (`FHC_STOCK_MODELS`) |
 | arguments | `hooks/fhc_args.py` | takes fhc's flags and your `--settings` out; finds the prompt words and session flags to drop for a follow-up run |
 | settings | `hooks/fhc_settings.py` | merges your `--settings` with fhc's into one file; with `--delegate` the Bash check and the delegate file |

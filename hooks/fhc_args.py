@@ -22,7 +22,11 @@ Every --settings (`--settings X` or `--settings=X`, a file path or inline JSON) 
 base and inherit lists and returned in order in "settings": Claude Code keeps only the last --settings, so fhc merges
 them with its own into the one --settings it passes (hooks/fhc_settings.py).
 
-parse() also returns "model": the value of the last --model passed to claude (None = none), which
+Only the newest model of each family runs (hooks/newest_models.py): a --model value that is an older claude-* id
+of a known family is replaced by the newest id in the pass-through and base lists, and main() prints a one-line note
+for it on stderr. parse() lists the swaps in "swapped" as (old, new) pairs.
+
+parse() also returns "model": the value of the last --model passed to claude, after any swap (None = none), which
 hooks/stock_models.py reads; it is not in the output below.
 
 Usage: fhc_args.py ARG...   Output, NUL-separated: transcript, done command ("" = none), done tries, headless,
@@ -34,6 +38,9 @@ import json
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from newest_models import newest, note  # noqa: E402
 
 VALUE = {"--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file", "--autocompact",
          "--debug-file", "--effort", "--environment", "--fallback-model", "--input-format", "--json-schema",
@@ -66,7 +73,7 @@ def parse(argv, env=None):
     env = os.environ if env is None else env
     res = {"transcript": env.get("FHC_TRANSCRIPT") == "1", "delegate": env.get("FHC_DELEGATE") == "1",
            "inherit": [], "settings": [], "dashdash": -1, "done": "", "tries": 3, "headless": False,
-           "resuming": False, "session_id": "", "model": None, "pass": [], "base": []}
+           "resuming": False, "session_id": "", "model": None, "swapped": [], "pass": [], "base": []}
     passthrough, base = res["pass"], res["base"]
     i, n = 0, len(argv)
 
@@ -134,6 +141,14 @@ def parse(argv, env=None):
             res["resuming"] = True
         if name == "--model":                      # the last one counts, as in claude
             res["model"] = a.partition("=")[2] if has_eq else (group[1] if len(group) > 1 else "")
+            new = newest(res["model"])
+            if new:                                # an older id: run the newest of its family
+                res["swapped"].append((res["model"], new))
+                if has_eq:
+                    group[0] = "--model=" + new
+                else:
+                    group[1] = new
+                res["model"] = new
         if name == "--session-id":
             res["session_id"] = a.partition("=")[2] if has_eq else (group[1] if len(group) > 1 else "")
         passthrough.extend(group)
@@ -151,6 +166,8 @@ def main():
     except ArgError as e:
         print(f"fhc: {e}", file=sys.stderr)
         return 2
+    for old, new in r["swapped"]:
+        print(note("fhc", old, new), file=sys.stderr)
     fields = ["1" if r["transcript"] else "0", r["done"], str(r["tries"]), "1" if r["headless"] else "0",
               "1" if r["resuming"] else "0", r["session_id"], "1" if r["delegate"] else "0",
               json.dumps(r["inherit"]), json.dumps(r["settings"]), str(r["dashdash"]),
