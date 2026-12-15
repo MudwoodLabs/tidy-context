@@ -348,13 +348,14 @@ class Fixes(GitBase):
     def test_timeouts_keep_progress_then_turn_snapshots_off(self):
         for i in range(1500):
             self.w("d%02d/f%04d.txt" % (i % 50, i), "content %d\n" % i)
-        # A git that waits 20 ms per call caps the hook at ~50 files a second on any machine, so 3 x 1 s can't
-        # finish 1,500 files; without it a fast enough machine finishes in the third attempt and only 2 timeouts happen.
+        # A git whose `add` waits 20 ms caps hashing at ~50 files a second on any machine, so 3 x 1 s can't finish
+        # 1,500 files; without it a fast enough machine finishes in the third attempt and only 2 timeouts happen.
+        # Only `add` waits: slowing every git call left a macOS runner no time to hash anything in the first attempt.
         slow = os.path.join(self.tmp.name, "slowbin")
         os.makedirs(slow)
         real_git = shutil.which("git")
         with open(os.path.join(slow, "git"), "w") as f:
-            f.write('#!/bin/sh\nsleep 0.02\nexec "%s" "$@"\n' % real_git)
+            f.write('#!/bin/sh\nfor a; do [ "$a" = add ] && sleep 0.02 && break; done\nexec "%s" "$@"\n' % real_git)
         os.chmod(os.path.join(slow, "git"), 0o755)
         env = dict(self.env, FHC_SNAPSHOT_TIMEOUT="1", FHC_SNAPSHOT_BATCH_FILES="1",
                    PATH=slow + os.pathsep + os.environ["PATH"])
