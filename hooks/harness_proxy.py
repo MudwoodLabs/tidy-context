@@ -110,7 +110,9 @@ def _per_million(i, cache_read, out):
 
 # Anthropic list prices as FreeHand records them (src/freehand/runtime/agent.py, "read 2026-10-06"): input, cache
 # read, output, USD per million tokens. Unknown models show no cost. Checked against Claude Code's own
-# total_cost_usd (one stock run, 2.2155 both ways once 1-hour writes are priced at 2x).
+# total_cost_usd (one stock run, 2.2155 both ways once 1-hour writes are priced at 2x). Older ids stay listed though
+# fhc now runs only the newest model of each family (hooks/newest_models.py): logs and transcripts of past runs
+# still name them.
 PRICING = {
     "claude-fable-5-2": _per_million(8, 0.20, 40),
     "claude-fable-5-1": _per_million(10, 0.25, 50),
