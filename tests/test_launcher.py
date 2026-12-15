@@ -27,14 +27,14 @@ class LauncherTest(unittest.TestCase):
         os.symlink(os.path.join(TESTS, "fake_claude.py"), os.path.join(self.bin, "claude"))
         self.log = os.path.join(self.tmp, "calls.jsonl")
 
-    def fhc(self, *args, **env):
+    def fhc(self, *args, script=FHC, **env):
         # Clean env: a test run from inside an fhc session inherits ANTHROPIC_BASE_URL (the outer proxy) etc.
         e = {k: v for k, v in os.environ.items()
              if not k.startswith(("FHC_", "FAKE_")) and k not in ("ANTHROPIC_BASE_URL", "DISABLE_AUTO_COMPACT",
                                                                          "BASH_MAX_OUTPUT_LENGTH")}
         e.update({"PATH": self.bin + os.pathsep + os.environ["PATH"], "FAKE_LOG": self.log,
                   "XDG_CACHE_HOME": os.path.join(self.tmp, "cache")}, **env)
-        p = subprocess.run([FHC, *args], cwd=self.work, env=e, capture_output=True, text=True,
+        p = subprocess.run([script, *args], cwd=self.work, env=e, capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, timeout=60)
         calls = [json.loads(line) for line in read(self.log).splitlines()] if os.path.exists(self.log) else []
         runs = os.listdir(os.path.join(self.tmp, "cache", "fhc", "runs"))
@@ -287,6 +287,25 @@ class LauncherTest(unittest.TestCase):
         p, calls, _ = self.fhc("-p", "task", ANTHROPIC_BASE_URL="http://elsewhere", FHC_PROXY_URL=outer,
                                FHC_PROXY_UPSTREAM="https://up.example")
         self.assertEqual(calls[0]["base_url"], "http://elsewhere")  # set to something else on purpose: kept
+
+    def test_rewriting_fhc_during_a_run(self):
+        # Rewriting the script in place while claude runs (same inode, as an editor or cp does) must not change what
+        # the running fhc does after claude exits: it once parsed the new bytes at the old offset and exited 2 with a
+        # syntax error.
+        repo = os.path.join(self.tmp, "repo")
+        shutil.copytree(os.path.dirname(TESTS), repo, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+        script = os.path.join(repo, "fhc")
+        junk = os.path.join(self.tmp, "junk")
+        with open(junk, "w") as f:
+            f.write("echo REWRITTEN >&2; exit 9\n" * (2 * os.path.getsize(script) // 26 + 1))
+        p, calls, _ = self.fhc("-p", "x", "--model", "haiku", script=script, FHC_STOCK_MODELS="",
+                               FAKE_BASH=f"cat {junk} > {script}")
+        self.assertEqual(calls[0]["bash_rc"], 0, calls[0]["bash_err"])
+        with open(script) as f:
+            self.assertTrue(f.read().startswith("echo REWRITTEN"))      # the rewrite happened mid-run
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("REWRITTEN", p.stderr)
+        self.assertNotIn("syntax error", p.stderr)
 
     def test_bad_flag(self):
         p = subprocess.run([FHC, "--done"], capture_output=True, text=True, cwd=self.work,
