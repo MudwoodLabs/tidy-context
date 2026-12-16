@@ -4,11 +4,15 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 FHC = os.path.join(os.path.dirname(TESTS), "fhc")
+sys.path.insert(0, os.path.join(os.path.dirname(TESTS), "hooks"))
+from build_prompt import DEADLINE  # noqa: E402
 
 
 def read(path):
@@ -306,6 +310,50 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertNotIn("REWRITTEN", p.stderr)
         self.assertNotIn("syntax error", p.stderr)
+
+    def test_deadline_exported_not_passed(self):
+        from_ = int(time.time())
+        p, (c,), _ = self.fhc("-p", "task", "--max-minutes", "30", "--model", "haiku", FHC_STOCK_MODELS="")
+        to = int(time.time())
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(from_ + 1800 <= int(c["env"]["FHC_DEADLINE"]) <= to + 1800, c["env"])
+        for flag in ("--max-minutes", "30", "--deadline"):
+            self.assertNotIn(flag, c["argv"])
+        self.assertTrue(c["argv"][1].endswith("\n\n" + DEADLINE), c["argv"][1][-200:])   # the prompt's last part
+        os.remove(self.log)
+        p, (c,), _ = self.fhc("--deadline=23:59", "-p", "task", "--model", "haiku", FHC_STOCK_MODELS="")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("--deadline=23:59", c["argv"])
+        self.assertTrue(0 < int(c["env"]["FHC_DEADLINE"]) - time.time() <= 24 * 3600)
+
+    def test_no_deadline_unchanged(self):
+        p, (c,), _ = self.fhc("-p", "task", "--model", "haiku", FHC_STOCK_MODELS="")
+        self.assertNotIn("FHC_DEADLINE", c["env"])
+        self.assertNotIn(DEADLINE, c["argv"][1])
+
+    def test_inherited_deadline_earlier_wins(self):
+        soon = str(int(time.time()) + 300)
+        p, (c,), _ = self.fhc("-p", "task", "--max-minutes", "60", FHC_DEADLINE=soon, FHC_STOCK_MODELS="")
+        self.assertEqual(c["env"]["FHC_DEADLINE"], soon)
+        self.assertIn(DEADLINE, c["argv"][1])
+        os.remove(self.log)
+        p, (c,), _ = self.fhc("-p", "task", "--max-minutes", "1", FHC_DEADLINE=soon, FHC_STOCK_MODELS="")
+        self.assertLess(int(c["env"]["FHC_DEADLINE"]), int(soon))
+
+    def test_bad_deadline_exit_2(self):
+        for args in (["--deadline", "7pm"], ["--max-minutes", "0"], ["--deadline", "10:00", "--max-minutes", "5"]):
+            with self.subTest(args=args):
+                p, calls, _ = self.fhc(*args, "-p", "x")
+                self.assertEqual(p.returncode, 2, p.stderr)
+                self.assertRegex(p.stderr, r"fhc: .*(--deadline|--max-minutes)")
+                self.assertEqual(calls, [])
+
+    def test_stock_deadline_warns_and_adds_nothing(self):
+        p, (c,), _ = self.fhc("-p", "task", "--model", "sonnet", "--max-minutes", "30", FHC_STOCK_MODELS="sonnet")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("no effect with stock Claude Code", p.stderr)
+        self.assertNotIn("--max-minutes", c["argv"])
+        self.assertNotIn(DEADLINE, json.dumps(c["argv"]))
 
     def test_bad_flag(self):
         p = subprocess.run([FHC, "--done"], capture_output=True, text=True, cwd=self.work,

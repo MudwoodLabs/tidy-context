@@ -7,8 +7,8 @@ filled in when the proxy's editable transcript is on, and is dropped otherwise. 
 With --delegate the sub-session paragraph (prompt-delegate.md, with fhc-sub's time limit from FHC_SUB_TIMEOUT)
 follows prompt.md. A handoff paragraph (headless runs) and then the skills list (skills_section; FHC_SKILLS=0
 leaves it out; Claude Code lists skills only through its Skill tool, which --tools Bash does not load) come before
-the project instructions; the --done paragraph, which changes from run to run, comes last so the rest of the
-prompt stays a stable cacheable prefix.
+the project instructions; the --done paragraph, which changes from run to run, and then the deadline sentence
+(--deadline; only when the run has one) come last so the rest of the prompt stays a stable cacheable prefix.
 
 Under --system-prompt Claude Code still loads the user's memory files (~/.claude/CLAUDE.md and auto-memory) and
 the project's CLAUDE.md files: measured 2026-12-10 on Claude Code 2.1.310, a -p request with --system-prompt carried
@@ -18,12 +18,14 @@ adding it here then sent it twice.) So only the file Claude Code leaves out is a
 files (docs/usage.md): each directory's AGENTS.md, from the filesystem root down to the working directory.
 With --stock (a model in FHC_STOCK_MODELS, hooks/stock_models.py) it prints only the handoff and finish-check
 paragraphs, which fhc passes with --append-system-prompt to stock Claude Code; empty output = nothing to append.
-Usage: build_prompt.py PROMPT_MD [TRANSCRIPT_PATH] [--delegate] [--handoff] [--done CMD] [--headless]
+Usage: build_prompt.py PROMPT_MD [TRANSCRIPT_PATH] [--delegate] [--handoff] [--done CMD] [--headless] [--deadline]
        build_prompt.py --stock [--handoff] [--done CMD] [--headless]
   TRANSCRIPT_PATH  include the editable-transcript paragraph (proxy on); omitted = hook meter, no transcript
   --delegate       include the sub-session paragraph (fhc-sub)
   --handoff        include the handoff paragraph ($FHC_HANDOFF)
   --done CMD       include the finish-check paragraph; with --headless it says a failure resumes the session
+  --deadline       add DEADLINE (the run has a deadline, fhc --deadline / --max-minutes); ignored with --stock,
+                   which has no meter
 """
 import argparse
 import os
@@ -33,6 +35,9 @@ HANDOFF = ("To continue in a fresh context, write a self-contained note to the f
            "variable FHC_HANDOFF and end your turn. The framework then starts a new session whose only message is "
            "that note. Nothing else carries over, so put in the note what the next session needs: the task, what "
            "is done, what is left, and where things are.")
+
+DEADLINE = ("This session has a deadline. The [harness] line shows how many minutes are left; the deadline is "
+            "not enforced.")
 
 
 def done_paragraph(cmd, headless):
@@ -153,6 +158,7 @@ def main():
     ap.add_argument("--done")
     ap.add_argument("--headless", action="store_true")
     ap.add_argument("--stock", action="store_true")
+    ap.add_argument("--deadline", action="store_true")
     a = ap.parse_args()
     if a.stock:
         parts = []
@@ -204,6 +210,8 @@ def main():
         prompt += "\n\n# Project instructions\n\n" + "\n\n".join(sections)
     if a.done:
         prompt += "\n\n# Finish check\n\n" + done_paragraph(a.done, a.headless)
+    if a.deadline:   # last: runs with and without a deadline share the prefix above
+        prompt += "\n\n" + DEADLINE
     print(prompt)
 
 

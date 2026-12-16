@@ -49,6 +49,8 @@ fhc -p "fix the failing test"        # headless
 fhc --model opus                     # any claude flag passes through
 fhc --transcript -p "task"           # FreeHand's editable transcript, through the local proxy
 fhc --done "make test" -p "fix the failing test"   # rerun until `make test` passes (3 runs of the check at most)
+fhc --deadline 17:30 -p "task"       # the meter shows the time left until 17:30 (not enforced)
+fhc --max-minutes 45 -p "task"       # the same, 45 minutes from now
 ```
 
 **Only the newest model of each family runs.** An older `claude-*` id is swapped for the newest one of its family,
@@ -90,7 +92,8 @@ Checked here only by imitating the panel's launch (stream-json on stdin, `--prin
 extension, its permission prompts, `/` commands and history list, and whether the panel passes `--model` (if it
 passes a Sonnet model, the panel runs stock Claude Code, as above).
 
-fhc's own flags (`--transcript`, `--done CMD`, `--done-tries N`, `--delegate`) are removed before the rest goes to
+fhc's own flags (`--transcript`, `--done CMD`, `--done-tries N`, `--delegate`, `--deadline HH:MM`,
+`--max-minutes N`, each value flag also as `--flag=VALUE`) are removed before the rest goes to
 `claude` unchanged. They may appear anywhere before a `--`; fhc's own `--session-id` is also put before a `--`.
 
 Your `--settings` (a file or inline JSON, `--settings X` or `--settings=X`) is not passed on as it is: Claude Code
@@ -130,6 +133,16 @@ directory (stdin `/dev/null`, output to `check-N.log`).
   the id after `-c`).
 - Every session run prints its own output, so with `--output-format json` a resumed run prints one JSON object per
   session, one after another.
+
+### Deadline: `--deadline HH:MM` / `--max-minutes N`
+
+A countdown, not a limit: nothing stops the session. `--deadline 17:30` is a local time today (tomorrow if it has
+passed); `--max-minutes 45` counts from when fhc starts; giving both is an error (exit 2, as is a bad value). fhc
+exports the deadline as `FHC_DEADLINE` (epoch seconds), the [harness] meter (hook or proxy) ends with
+`| 12 min left` or `| deadline passed 3 min ago`, and one sentence at the very end of the prompt says the session
+has a deadline. Sub-sessions (`fhc-sub`) and fhc runs started inside the session inherit `FHC_DEADLINE`; if such a
+run is given its own deadline, the earlier one wins. It has no effect for models in `FHC_STOCK_MODELS` (stock
+Claude Code has no meter); fhc says so on stderr when you pass the flag there.
 
 ### Handoff (headless only)
 

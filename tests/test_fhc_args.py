@@ -93,8 +93,8 @@ class ArgsTest(unittest.TestCase):
         out = subprocess.run([sys.executable, os.path.join(HOOKS, "fhc_args.py"), "--done", "true", "-p", "a b"],
                              capture_output=True, env={"PATH": os.environ["PATH"]}, check=True).stdout
         self.assertEqual(out.split(b"\0")[:-1],
-                         [b"0", b"true", b"3", b"1", b"0", b"", b"0", b"[]", b"[]", b"-1", b"2", b"-p", b"a b", b"1",
-                          b"-p"])
+                         [b"0", b"true", b"3", b"1", b"0", b"", b"0", b"[]", b"[]", b"", b"0", b"-1", b"2", b"-p",
+                          b"a b", b"1", b"-p"])
         bad = subprocess.run([sys.executable, os.path.join(HOOKS, "fhc_args.py"), "--done"], capture_output=True)
         self.assertEqual(bad.returncode, 2)
 
