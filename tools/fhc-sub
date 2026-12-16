@@ -23,7 +23,7 @@ fhc-sub is equivalent to allowing it to run claude, with any permissions the acc
 a forged sub-session take deliberate work, nothing more.
 
 The sub-session is `fhc -p --model M --output-format json` plus exactly the parent's permission flags; the task
-goes on stdin. fhc-sub takes no flag but --model, refuses a parent that ran with bypassPermissions or
+goes on stdin. fhc-sub takes no flag but --model (and --max-budget-usd, below), refuses a parent that ran with bypassPermissions or
 --dangerously-skip-permissions (or an unknown mode or flag in the list), and adds no permission mode of its own:
 when the parent named none, the sub's mode comes from the same settings as the parent's. Other settings for the
 sub: FHC_SNAPSHOT=0 (the parent snapshots the folder), no --transcript, no --delegate, no --see (FHC_SEE=0: a
@@ -45,6 +45,12 @@ and appends a row to $FHC_RUN_DIR/sub-usage.jsonl. Cost is priced with harness_p
 per API response from the sub-session's JSONL when Claude Code wrote one (cost_source "session-jsonl"), else from
 the result's per-model totals ("model-usage"; the long-context tier cannot be told apart there), else Claude
 Code's own total_cost_usd ("claude-total"). Exit status: the sub-session's, 124 on timeout, 2 on refusal.
+
+Budget (hooks/budget.py): when the parent fhc has a family budget (--max-budget-usd X or FHC_BUDGET_USD=X, exported
+as FHC_BUDGET_USD), fhc-sub first computes what is left: X minus the parent run's own sessions (priced from their
+session JSONLs with harness_proxy.usage_cost) and the sub-sessions already in sub-usage.jsonl. Nothing left: it
+says so on stdout and stderr, starts nothing and exits 2. Otherwise the sub gets `--max-budget-usd LEFT`, or
+fhc-sub's own --max-budget-usd D when that is smaller. No family budget: only an own D is passed, else nothing.
 """
 import glob
 import json
@@ -63,13 +69,15 @@ sys.path.insert(0, os.path.join(ROOT, "hooks"))
 from fhc_args import INHERIT, VALUE, VARIADIC  # noqa: E402
 from newest_models import newest, note  # noqa: E402
 from stock_models import is_stock  # noqa: E402
+from budget import BudgetError, env_budget, family_spent, floor_usd, fmt_usd, parse_usd  # noqa: E402
 
 FHC = os.path.join(ROOT, "fhc")
 ALIASES = {"haiku", "sonnet", "opus"}
 MODEL_ID = re.compile(r"^claude-[a-z0-9][a-z0-9.-]*$")
 # Modes a sub-session may inherit. bypassPermissions never; a mode this list does not know is refused too.
 MODES = {"default", "manual", "acceptEdits", "plan", "dontAsk", "auto"}
-USAGE = 'usage: fhc-sub --model haiku|sonnet|opus|claude-... "task"   (or the task on stdin)'
+USAGE = ('usage: fhc-sub --model haiku|sonnet|opus|claude-... [--max-budget-usd D] "task"   '
+         '(or the task on stdin)')
 
 
 class Refuse(Exception):
@@ -77,8 +85,9 @@ class Refuse(Exception):
 
 
 def parse_cli(argv):
-    """(model, task words). Only --model is accepted: permissions come from the parent session, not from here."""
-    model, words, i = None, [], 0
+    """(model, task words, own budget or None). Only --model and --max-budget-usd are accepted: permissions come
+    from the parent session, not from here."""
+    model, words, i, own = None, [], 0, None
     while i < len(argv):
         a = argv[i]
         if a == "--":
@@ -92,11 +101,23 @@ def parse_cli(argv):
         if a.startswith("--model="):
             model, i = a.partition("=")[2], i + 1
             continue
+        if a == "--max-budget-usd" or a.startswith("--max-budget-usd="):
+            if "=" in a:
+                v, i = a.partition("=")[2], i + 1
+            elif i + 1 >= len(argv):
+                raise Refuse("--max-budget-usd needs a value")
+            else:
+                v, i = argv[i + 1], i + 2
+            try:
+                own = parse_usd("--max-budget-usd", v)
+            except BudgetError as e:
+                raise Refuse(str(e))
+            continue
         if a in ("-h", "--help"):
             print(USAGE)
             sys.exit(0)
         if a.startswith("-") and a != "-":
-            raise Refuse(f"unknown option {a!r}: fhc-sub takes only --model; the sub-session's permissions are "
+            raise Refuse(f"unknown option {a!r}: fhc-sub takes only --model and --max-budget-usd; the sub-session's permissions are "
                          "the parent's (put a task that starts with '-' after '--' or on stdin)")
         words.append(a)
         i += 1
@@ -108,7 +129,23 @@ def parse_cli(argv):
     if new:                                    # an older id: run the newest of its family (hooks/newest_models.py)
         print(note("fhc-sub", model, new), file=sys.stderr)
         model = new
-    return model, words
+    return model, words, own
+
+
+def budget_cap(family, own, run_dir):
+    """The --max-budget-usd to give the sub-session (None = none) and a refusal message (None = start it).
+    family = the family budget (FHC_BUDGET_USD) or None; own = fhc-sub's own --max-budget-usd or None. With a
+    family budget, what is left of it after the run's sessions and recorded sub-sessions (hooks/budget.py), rounded
+    down to 4 decimals; nothing left = refuse. The smaller of that and own wins."""
+    if family is None:
+        return own, None
+    spent = family_spent(run_dir)
+    left = floor_usd(family - spent["total"])
+    if left <= 0:
+        msg = (f"the family budget ${family:.2f} is spent: ${spent['total']:.4f} so far (this session "
+               f"${spent['sessions']:.4f}, sub-sessions ${spent['subs']:.4f}); no sub-session started")
+        return None, msg
+    return (left if own is None else min(own, left)), None
 
 
 def check_inherit(args):
@@ -320,7 +357,11 @@ def main():
             raise Refuse(f"fhc-sub (pid {outer}) is among this process's ancestors; a sub-session cannot start "
                          "sub-sessions")
         delegate = load_delegate(env.get("FHC_DELEGATE_FILE"), env.get("FHC_DELEGATE_TOKEN"))
-        model, words = parse_cli(sys.argv[1:])
+        model, words, own_budget = parse_cli(sys.argv[1:])
+        try:
+            family = env_budget(env)
+        except BudgetError as e:
+            raise Refuse(str(e))
         inherit = check_inherit(delegate.get("permissions"))
         task = " ".join(words)
         if not task.strip() and not sys.stdin.isatty():
@@ -337,6 +378,11 @@ def main():
 
     run_dir = delegate["run_dir"]
     os.makedirs(run_dir, exist_ok=True)
+    cap, refusal = budget_cap(family, own_budget, run_dir)
+    if refusal:                      # on stdout too: the model reads both
+        print(f"fhc-sub: {refusal}")
+        print(f"fhc-sub: {refusal}", file=sys.stderr)
+        return 2
     workdir = delegate["dir"]
     parent_session = None
     try:
@@ -357,6 +403,8 @@ def main():
 
     setup = "stock" if is_stock(model, sub_env) else "fhc"
     cmd = [FHC, "-p", "--model", model, "--output-format", "json"] + inherit
+    if cap is not None:
+        cmd += ["--max-budget-usd", fmt_usd(cap)]
     stamp = time.strftime("%Y%m%d-%H%M%S")
     log_path = os.path.join(run_dir, f"sub-{stamp}-{os.getpid()}.log")
     t0 = time.time()

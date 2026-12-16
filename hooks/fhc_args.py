@@ -36,13 +36,18 @@ the flag's and FHC_DEADLINE's (a parent fhc session exports FHC_DEADLINE, so a s
 the parent's deadline unless its own is earlier); "deadline_flag" is True when a flag gave one. Nothing enforces the
 deadline: the [harness] meter shows the time left (harness_proxy.deadline_text).
 
+parse() returns the family budget in "budget" (None = none; hooks/budget.py): the smaller of the last
+--max-budget-usd passed to claude and FHC_BUDGET_USD (a parent fhc session exports it, so a sub-session never gets
+more than its parent's family has left). The flag itself still goes to claude unchanged; a value that is not a
+plain non-negative number is an error (exit 2).
+
 --see (or FHC_SEE=1) gives the model the Read tool limited to images (hooks/read_images_only.py); parse() returns it
 in "see". It is not in INHERIT: a --delegate sub-session never gets it (tools/fhc-sub also sets FHC_SEE=0).
 
 Usage: fhc_args.py ARG...   Output, NUL-separated: transcript, done command ("" = none), done tries, headless,
 resuming, user's --session-id ("" = none), delegate, inherit args as a JSON list, user settings values as a JSON
 list, the deadline as whole epoch seconds ("" = none), whether a deadline flag was given ("1"/"0"), see ("1"/"0"), the index of
-"--" in the pass-through list (-1 = none), then a count and that many pass-through args, then a count and that many
+"--" in the pass-through list (-1 = none), the family budget in dollars ("" = none), then a count and that many pass-through args, then a count and that many
 base args. Exit 2 with a message on a bad fhc flag.
 """
 import json
@@ -53,6 +58,7 @@ from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from newest_models import newest, note  # noqa: E402
+from budget import BudgetError, env_budget, floor_usd, fmt_usd, parse_usd  # noqa: E402
 
 VALUE = {"--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file", "--autocompact",
          "--debug-file", "--effort", "--environment", "--fallback-model", "--input-format", "--json-schema",
@@ -114,9 +120,10 @@ def parse(argv, env=None, now=None):
            "transcript": env.get("FHC_TRANSCRIPT") == "1", "delegate": env.get("FHC_DELEGATE") == "1",
            "see": env.get("FHC_SEE") == "1",
            "inherit": [], "settings": [], "dashdash": -1, "done": "", "tries": 3, "headless": False,
-           "resuming": False, "session_id": "", "model": None, "swapped": [], "pass": [], "base": []}
+           "resuming": False, "session_id": "", "model": None, "swapped": [], "pass": [], "base": [], "budget": None}
     passthrough, base = res["pass"], res["base"]
     i, n = 0, len(argv)
+    flag_budget = None
 
     def fhc_value(name, a, i):
         if a.startswith(name + "="):
@@ -207,6 +214,8 @@ def parse(argv, env=None, now=None):
                 else:
                     group[1] = new
                 res["model"] = new
+        if name == "--max-budget-usd":            # the last one counts, as in claude
+            flag_budget = a.partition("=")[2] if has_eq else (group[1] if len(group) > 1 else "")
         if name == "--session-id":
             res["session_id"] = a.partition("=")[2] if has_eq else (group[1] if len(group) > 1 else "")
         passthrough.extend(group)
@@ -215,6 +224,12 @@ def parse(argv, env=None, now=None):
         if name not in SESSION:
             base.extend(group)
         i = j
+    try:
+        budgets = [b for b in (env_budget(env), None if flag_budget is None else
+                               parse_usd("--max-budget-usd", flag_budget)) if b is not None]
+    except BudgetError as e:
+        raise ArgError(str(e))
+    res["budget"] = min(budgets) if budgets else None
     parent = inherited_deadline(env)
     if own:
         res["deadline_flag"] = True
@@ -236,7 +251,7 @@ def main():
               "1" if r["resuming"] else "0", r["session_id"], "1" if r["delegate"] else "0",
               json.dumps(r["inherit"]), json.dumps(r["settings"]),
               "" if r["deadline"] is None else str(r["deadline"]), "1" if r["deadline_flag"] else "0",
-              "1" if r["see"] else "0", str(r["dashdash"]),
+              "1" if r["see"] else "0", str(r["dashdash"]), "" if r["budget"] is None else fmt_usd(floor_usd(r["budget"])),
               str(len(r["pass"]))] + r["pass"] \
         + [str(len(r["base"]))] + r["base"]
     sys.stdout.write("".join(f + "\0" for f in fields))

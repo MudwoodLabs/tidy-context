@@ -52,6 +52,7 @@ fhc --done "make test" -p "fix the failing test"   # rerun until `make test` pas
 fhc --deadline 17:30 -p "task"       # the meter shows the time left until 17:30 (not enforced)
 fhc --max-minutes 45 -p "task"       # the same, 45 minutes from now
 fhc --see -p "check shot.png"        # the Read tool too, for images only
+fhc --delegate --max-budget-usd 2 -p "task"   # $2 shared by this session and its fhc-sub sub-sessions
 ```
 
 **Only the newest model of each family runs.** An older `claude-*` id is swapped for the newest one of its family,
@@ -212,6 +213,16 @@ session that itself runs stock ignores `--delegate`.
   `<run dir>/sub-usage.jsonl` (model, `setup`, usage, Claude Code's `total_cost_usd`, `cost_usd` priced with the meter's
   `usage_cost()` from the sub's session JSONL, `cost_source`, turns, duration, session ids). The meter line adds
   `| subs N $S, total $T`.
+- Shared budget: when the parent has `--max-budget-usd X` (a claude flag fhc passes on unchanged) or
+  `FHC_BUDGET_USD=X` (with both, the smaller), fhc exports `FHC_BUDGET_USD` and `FHC_BUDGET_DIR` (its run
+  directory). Before each sub, `fhc-sub` computes what is left: X minus this run's sessions (priced from their
+  session JSONLs with `usage_cost()`, as the meter does) and the subs in `sub-usage.jsonl`. Nothing left: it says
+  so on stdout and stderr, starts nothing and exits 2. Otherwise the sub gets `--max-budget-usd <left>` (rounded
+  down to 4 decimals), or `fhc-sub --max-budget-usd D` when D is smaller. The meter adds `| budget $X, $R left`.
+  Limits: Claude Code enforces `--max-budget-usd` only in print mode and only on the session's own calls, so an
+  interactive parent is not stopped by it; two subs started at the same moment both see the same amount left (it
+  is checked, not reserved); a session JSONL that cannot be found or a model without a price counts as $0.
+  No budget set: nothing is exported and the sub's arguments and the meter are unchanged.
 - Limits: the model's Bash call has Claude Code's own timeout (2 minutes unless the model asks for more), which
   may cut a long sub-session short (not tested); `fhc-sub` stops the sub on SIGTERM/SIGINT/SIGHUP, but not if it
   is killed with SIGKILL. With handoffs, sub costs are counted per parent session.
@@ -233,6 +244,7 @@ Settings (environment variables):
 | `FHC_OUTPUT_MAX_CHARS` | 40000 | FreeHand setup only: cap on one Bash call's output (Claude Code saves the rest to a file and gives the model its path); a whole number ≥ 1, else exit 2; a `bashOutputMaxChars` in your `--settings` wins |
 | `FHC_DELEGATE=1` | off | same as `--delegate` |
 | `FHC_SUB_TIMEOUT` | 900 | with `--delegate`: seconds before `fhc-sub` stops a sub-session |
+| `FHC_BUDGET_USD` | unset | a spend budget shared by the session and its `fhc-sub` sub-sessions (see Sub-sessions) |
 | `FHC_DELEGATE_ANYWAY=1` | off | with `--delegate`: start even though the session's Bash is restricted (see above) |
 
 ## How it works
@@ -245,6 +257,7 @@ Settings (environment variables):
 | arguments | `hooks/fhc_args.py` | takes fhc's flags and your `--settings` out; finds the prompt words and session flags to drop for a follow-up run |
 | settings | `hooks/fhc_settings.py` | merges your `--settings` with fhc's into one file; with `--delegate` the Bash check and the delegate file |
 | prompt | `prompt.md`, `prompt-transcript.md`, `hooks/build_prompt.py` | FreeHand's prompt (MIT); the transcript paragraph only with `--transcript`; handoff and finish-check paragraphs; the skills list; the project's instructions |
+| budget | `hooks/budget.py` | the family budget: what this run and its sub-sessions spent, what is left for `fhc-sub` and the meter |
 | meter | `hooks/meter.py` | PostToolUse hook: the `[harness]` line from the session's own JSONL (default); not registered for stock models |
 | session id | `hooks/session_start.py` | SessionStart hook: records the session id for `--done` resumes |
 | harness proxy | `hooks/harness_proxy.py` | only with `--transcript` (or `FHC_USAGE_LOG`): localhost proxy set as `ANTHROPIC_BASE_URL`; see below |

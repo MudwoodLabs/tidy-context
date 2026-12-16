@@ -28,6 +28,8 @@
 #                         one level deep only. Its cost goes to $FHC_RUN_DIR/sub-usage.jsonl and the meter line.
 #                         Not a security boundary: allowing fhc-sub is equivalent to allowing claude, so fhc refuses
 #                         --delegate when the session's Bash is restricted (unless FHC_DELEGATE_ANYWAY=1).
+#                         With a budget (--max-budget-usd X or FHC_BUDGET_USD=X) the parent and its sub-sessions
+#                         share it: fhc-sub refuses when nothing is left and passes a sub only what is left.
 #
 # Only the newest model of each family runs: an older claude-* id given with --model (claude-fable-5-1) is swapped
 # for the newest (claude-fable-5-2) with a one-line note on stderr (hooks/newest_models.py, via hooks/fhc_args.py).
@@ -57,6 +59,8 @@
 #   FHC_OUTPUT_MAX_CHARS=40000  cap on one Bash call's output (FreeHand's tool_output_max_chars default)
 #   FHC_DELEGATE=1            same as --delegate
 #   FHC_SUB_TIMEOUT=900       with --delegate: seconds before fhc-sub stops a sub-session
+#   FHC_BUDGET_USD=X          a spend budget shared with fhc-sub sub-sessions (with --max-budget-usd, the smaller);
+#                             the meter shows "budget $X, $R left" (hooks/budget.py)
 #   FHC_DELEGATE_ANYWAY=1     with --delegate: start even though the session's Bash is restricted
 #   FHC_STOCK_MODELS="sonnet" models (spaces or commas) that run stock Claude Code instead: an explicit
 #                             --model (the last one) matching an entry (hooks/stock_models.py) drops --system-prompt,
@@ -94,8 +98,8 @@ WANT_TRANSCRIPT="${F[0]}"; DONE_CMD="${F[1]}"; DONE_TRIES="${F[2]}"; HEADLESS="$
 # no finish-check resume loop.
 if [ "${FHC_PANEL:-0}" = "1" ]; then HEADLESS=0; fi
 USER_SID="${F[5]}"; DELEGATE="${F[6]}"; INHERIT_JSON="${F[7]}"; USER_SETTINGS_JSON="${F[8]}"
-DEADLINE="${F[9]}"; DEADLINE_FLAG="${F[10]}"; SEE="${F[11]}"; DASHDASH="${F[12]}"
-i=13; n="${F[$i]}"; PASS=("${F[@]:$((i + 1)):$n}"); i=$((i + 1 + n))
+DEADLINE="${F[9]}"; DEADLINE_FLAG="${F[10]}"; SEE="${F[11]}"; DASHDASH="${F[12]}"; BUDGET="${F[13]}"
+i=14; n="${F[$i]}"; PASS=("${F[@]:$((i + 1)):$n}"); i=$((i + 1 + n))
 n="${F[$i]}"; BASE=("${F[@]:$((i + 1)):$n}")
 
 whole_number() {   # whole_number NAME VALUE: exit 2 unless VALUE is digits only
@@ -127,6 +131,10 @@ export FHC_RUN_DIR="$RUN_DIR"   # fhc-sub writes sub-usage.jsonl here; the meter
 # The deadline (epoch seconds; the earlier of --deadline / --max-minutes and an inherited FHC_DEADLINE): both meters
 # (hooks/meter.py, the proxy) read it, and fhc-sub passes the environment on, so a sub-session inherits it.
 if [ -n "$DEADLINE" ]; then export FHC_DEADLINE="$DEADLINE"; fi
+# The family budget (dollars; the smaller of --max-budget-usd and an inherited FHC_BUDGET_USD; hooks/budget.py):
+# fhc-sub gives a sub-session only what is left of it, counted from this run's ledger in FHC_BUDGET_DIR; the meter
+# shows it. Unset: nothing exported.
+if [ -n "$BUDGET" ]; then export FHC_BUDGET_USD="$BUDGET" FHC_BUDGET_DIR="$RUN_DIR"; fi
 
 # Stock setup: a --model named in FHC_STOCK_MODELS (default "sonnet"; empty = off) runs stock Claude Code
 # (hooks/stock_models.py). Decided only from an explicit --model passed to claude (the last one counts).
