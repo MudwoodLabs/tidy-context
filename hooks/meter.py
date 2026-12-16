@@ -11,8 +11,10 @@ One API response is written as several JSONL lines (one per content block) with 
 id; each response is counted once, from its last line. "turn" is the number of distinct responses, "context" the
 last response's input + cache read + cache write + output, cost API-equivalent from harness_proxy.usage_cost(),
 elapsed time since the session file's first timestamp. With fhc --delegate, the sub-sessions fhc-sub
-recorded for this session in $FHC_RUN_DIR/sub-usage.jsonl are added: "| subs N $S, total $T". The hook waits (up to 2 s) for the response that
-called the tool to reach the file, so it is counted. Any error: no output, exit 0, so the tool call never fails.
+recorded for this session in $FHC_RUN_DIR/sub-usage.jsonl are added: "| subs N $S, total $T". With a deadline
+(FHC_DEADLINE, from fhc --deadline / --max-minutes) the time left is appended: "| 12 min left" or "| deadline passed
+3 min ago" (harness_proxy.deadline_text, shared with the proxy's meter). The hook waits (up to 2 s) for the
+response that called the tool to reach the file, so it is counted. Any error: no output, exit 0, so the tool call never fails.
 """
 import json
 import os
@@ -62,7 +64,7 @@ def responses(path):
 
 
 def meter(path, now=None, run_dir=None, session=None):
-    from harness_proxy import format_meter, sub_totals, usage_cost
+    from harness_proxy import env_deadline, format_meter, sub_totals, usage_cost
     resp, t0 = responses(path)
     if not resp:
         return None
@@ -82,7 +84,8 @@ def meter(path, now=None, run_dir=None, session=None):
                                       "output_tokens"))
     now = time.time() if now is None else now
     minutes = max(0.0, (now - t0) / 60) if t0 else 0.0
-    return format_meter(len(resp), ctx, total_in, cached, out, cost, minutes, sub_totals(run_dir, session))
+    return format_meter(len(resp), ctx, total_in, cached, out, cost, minutes, sub_totals(run_dir, session),
+                        deadline=env_deadline(), now=now)
 
 
 def wait_for(path, needle, timeout=2.0, step=0.05, tail=262144):

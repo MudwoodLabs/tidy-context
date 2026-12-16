@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Split fhc's command line into fhc's own flags and the arguments passed to claude.
 
-fhc's flags: --transcript, --delegate, --done CMD (or --done=CMD), --done-tries N (or --done-tries=N). They are
-removed; every other argument goes to claude unchanged and in order. To tell a flag's value from the prompt,
-claude's flags are walked the way its parser (commander) reads them: a flag listed in VALUE takes the next
-argument, one in VARIADIC takes every following argument up to the next one that starts with "-", one in OPTIONAL
-takes the next argument unless it starts with "-". Tables from `claude --help` of Claude Code 2.1.340; an unknown
-flag is taken to have no value. Nothing after "--" is read as a flag.
+fhc's flags: --transcript, --delegate, --see, --done CMD (or --done=CMD), --done-tries N (or --done-tries=N), --deadline
+HH:MM (or --deadline=HH:MM), --max-minutes N (or --max-minutes=N). They are removed; every other argument goes to
+claude unchanged and in order. To tell a flag's value from the prompt, claude's flags are walked the way its parser
+(commander) reads them: a flag listed in VALUE takes the next argument, one in VARIADIC takes every following
+argument up to the next one that starts with "-", one in OPTIONAL takes the next argument unless it starts with "-".
+Tables from `claude --help` of Claude Code 2.1.340; an unknown flag is taken to have no value. Nothing after "--" is
+read as a flag.
 
 Besides the pass-through list it gives the "base" arguments for a follow-up headless run of the same setup (a
 --done resume or a handoff): the pass-through list without prompt words and without the flags that pick a
@@ -29,15 +30,26 @@ for it on stderr. parse() lists the swaps in "swapped" as (old, new) pairs.
 parse() also returns "model": the value of the last --model passed to claude, after any swap (None = none), which
 hooks/stock_models.py reads; it is not in the output below.
 
+--deadline HH:MM is a local time today, or tomorrow if it has already passed; --max-minutes N counts from now.
+Giving both is an error. parse() returns the deadline as an epoch time in "deadline" (None = none): the earlier of
+the flag's and FHC_DEADLINE's (a parent fhc session exports FHC_DEADLINE, so a sub-session started inside it keeps
+the parent's deadline unless its own is earlier); "deadline_flag" is True when a flag gave one. Nothing enforces the
+deadline: the [harness] meter shows the time left (harness_proxy.deadline_text).
+
+--see (or FHC_SEE=1) gives the model the Read tool limited to images (hooks/read_images_only.py); parse() returns it
+in "see". It is not in INHERIT: a --delegate sub-session never gets it (tools/fhc-sub also sets FHC_SEE=0).
+
 Usage: fhc_args.py ARG...   Output, NUL-separated: transcript, done command ("" = none), done tries, headless,
 resuming, user's --session-id ("" = none), delegate, inherit args as a JSON list, user settings values as a JSON
-list, the index of "--" in the pass-through list (-1 = none), then a count and that many pass-through args, then a
-count and that many base args. Exit 2 with a message on a bad fhc flag.
+list, the deadline as whole epoch seconds ("" = none), whether a deadline flag was given ("1"/"0"), see ("1"/"0"), the index of
+"--" in the pass-through list (-1 = none), then a count and that many pass-through args, then a count and that many
+base args. Exit 2 with a message on a bad fhc flag.
 """
 import json
 import os
 import re
 import sys
+from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from newest_models import newest, note  # noqa: E402
@@ -63,15 +75,44 @@ RESUMING = {"-c", "--continue", "-r", "--resume", "--from-pr", "--teleport"}
 INHERIT = {"--permission-mode", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools",
            "--add-dir", "--setting-sources", "--restricted", "--dangerously-skip-permissions"}
 WHOLE = re.compile(r"^[0-9]+$")
+CLOCK = re.compile(r"^([0-9]{1,2}):([0-9]{2})$")
+MAX_MINUTES = 7 * 24 * 60   # a week: larger values are taken for a typo
 
 
 class ArgError(Exception):
     pass
 
 
-def parse(argv, env=None):
+def deadline_at(clock, now):
+    """Epoch seconds of the local time HH:MM today, or tomorrow if that is not after `now` (a naive local datetime)."""
+    m = CLOCK.match(clock)
+    if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+        raise ArgError(f"--deadline needs a local time HH:MM (00:00 to 23:59), not {clock!r}")
+    day = now.date()
+    t = datetime(day.year, day.month, day.day, int(m.group(1)), int(m.group(2)))
+    if t <= now:
+        tomorrow = day + timedelta(days=1)
+        t = datetime(tomorrow.year, tomorrow.month, tomorrow.day, t.hour, t.minute)
+    return int(t.timestamp())
+
+
+def inherited_deadline(env):
+    v = (env.get("FHC_DEADLINE") or "").strip()
+    if not v:
+        return None
+    if not WHOLE.match(v):
+        raise ArgError(f"FHC_DEADLINE must be whole epoch seconds, not {v!r}")
+    return int(v)
+
+
+def parse(argv, env=None, now=None):
+    """now: a naive local datetime, for --deadline and --max-minutes (default: the current time)."""
     env = os.environ if env is None else env
-    res = {"transcript": env.get("FHC_TRANSCRIPT") == "1", "delegate": env.get("FHC_DELEGATE") == "1",
+    now = datetime.now() if now is None else now
+    own = None                                     # ("--deadline" | "--max-minutes", epoch)
+    res = {"deadline": None, "deadline_flag": False,
+           "transcript": env.get("FHC_TRANSCRIPT") == "1", "delegate": env.get("FHC_DELEGATE") == "1",
+           "see": env.get("FHC_SEE") == "1",
            "inherit": [], "settings": [], "dashdash": -1, "done": "", "tries": 3, "headless": False,
            "resuming": False, "session_id": "", "model": None, "swapped": [], "pass": [], "base": []}
     passthrough, base = res["pass"], res["base"]
@@ -98,6 +139,10 @@ def parse(argv, env=None):
             res["delegate"] = True
             i += 1
             continue
+        if a == "--see":
+            res["see"] = True
+            i += 1
+            continue
         if a == "--done" or a.startswith("--done="):
             res["done"], i = fhc_value("--done", a, i)
             if not res["done"].strip():
@@ -110,6 +155,19 @@ def parse(argv, env=None):
             res["tries"] = int(v)
             if res["tries"] < 1:
                 raise ArgError("--done-tries must be at least 1")
+            continue
+        if a in ("--deadline", "--max-minutes") or a.startswith(("--deadline=", "--max-minutes=")):
+            name = a.partition("=")[0]
+            v, i = fhc_value(name, a, i)
+            if own and own[0] != name:
+                raise ArgError("--deadline and --max-minutes cannot both be given; pick one")
+            if name == "--deadline":
+                own = (name, deadline_at(v.strip(), now))
+            else:
+                if not WHOLE.match(v) or not 1 <= int(v) <= MAX_MINUTES:
+                    raise ArgError(f"--max-minutes needs a whole number of minutes from 1 to {MAX_MINUTES}, "
+                                   f"not {v!r}")
+                own = (name, int(now.timestamp()) + int(v) * 60)
             continue
         if a == "--settings" or a.startswith("--settings="):
             v, i = fhc_value("--settings", a, i)
@@ -157,6 +215,12 @@ def parse(argv, env=None):
         if name not in SESSION:
             base.extend(group)
         i = j
+    parent = inherited_deadline(env)
+    if own:
+        res["deadline_flag"] = True
+        res["deadline"] = own[1] if parent is None else min(own[1], parent)
+    else:
+        res["deadline"] = parent
     return res
 
 
@@ -170,7 +234,9 @@ def main():
         print(note("fhc", old, new), file=sys.stderr)
     fields = ["1" if r["transcript"] else "0", r["done"], str(r["tries"]), "1" if r["headless"] else "0",
               "1" if r["resuming"] else "0", r["session_id"], "1" if r["delegate"] else "0",
-              json.dumps(r["inherit"]), json.dumps(r["settings"]), str(r["dashdash"]),
+              json.dumps(r["inherit"]), json.dumps(r["settings"]),
+              "" if r["deadline"] is None else str(r["deadline"]), "1" if r["deadline_flag"] else "0",
+              "1" if r["see"] else "0", str(r["dashdash"]),
               str(len(r["pass"]))] + r["pass"] \
         + [str(len(r["base"]))] + r["base"]
     sys.stdout.write("".join(f + "\0" for f in fields))

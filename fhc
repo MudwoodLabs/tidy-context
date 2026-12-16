@@ -12,6 +12,16 @@
 #                         on failure resume the same session with the output, up to --done-tries runs of CMD in
 #                         all. Interactive: run it once after you exit and print the result.
 #   --done-tries N        how many times the check may run (default 3)
+#   --deadline HH:MM      a deadline the [harness] meter counts down to ("| 12 min left"): a local time today, or
+#                         tomorrow if it has passed. Not enforced: nothing stops the session. Exported as FHC_DEADLINE
+#                         (epoch seconds), so sub-sessions and fhc runs started inside this one inherit it; when one
+#                         is inherited and one is given, the earlier wins. No effect for FHC_STOCK_MODELS (no meter).
+#   --max-minutes N       the same, N minutes from when fhc starts. Giving both --deadline and --max-minutes is an
+#                         error (exit 2).
+#   --see                 let the model look at images (also FHC_SEE=1): --tools "Bash,Read", with a PreToolUse hook
+#                         (hooks/read_images_only.py) that denies any Read but a png/jpg/gif/webp file, and one prompt
+#                         paragraph saying so. Refuses to start (exit 2) when settings turn hooks off. No effect for
+#                         FHC_STOCK_MODELS (stock Claude Code has Read anyway); a --delegate sub never gets it.
 #   --delegate            sub-sessions (also FHC_DELEGATE=1): the prompt says the model can run
 #                         `fhc-sub --model haiku|sonnet|opus "task"`, a headless fhc session with no context, the
 #                         same project directory and the parent's permission flags and settings (bypass refused),
@@ -83,8 +93,9 @@ WANT_TRANSCRIPT="${F[0]}"; DONE_CMD="${F[1]}"; DONE_TRIES="${F[2]}"; HEADLESS="$
 # The VS Code panel (tools/fhc-vscode) runs claude in print/stream mode, but a person is driving: no handoff,
 # no finish-check resume loop.
 if [ "${FHC_PANEL:-0}" = "1" ]; then HEADLESS=0; fi
-USER_SID="${F[5]}"; DELEGATE="${F[6]}"; INHERIT_JSON="${F[7]}"; USER_SETTINGS_JSON="${F[8]}"; DASHDASH="${F[9]}"
-i=10; n="${F[$i]}"; PASS=("${F[@]:$((i + 1)):$n}"); i=$((i + 1 + n))
+USER_SID="${F[5]}"; DELEGATE="${F[6]}"; INHERIT_JSON="${F[7]}"; USER_SETTINGS_JSON="${F[8]}"
+DEADLINE="${F[9]}"; DEADLINE_FLAG="${F[10]}"; SEE="${F[11]}"; DASHDASH="${F[12]}"
+i=13; n="${F[$i]}"; PASS=("${F[@]:$((i + 1)):$n}"); i=$((i + 1 + n))
 n="${F[$i]}"; BASE=("${F[@]:$((i + 1)):$n}")
 
 whole_number() {   # whole_number NAME VALUE: exit 2 unless VALUE is digits only
@@ -113,6 +124,9 @@ fi
 unset FHC_PROXY_URL FHC_PROXY_UPSTREAM
 
 export FHC_RUN_DIR="$RUN_DIR"   # fhc-sub writes sub-usage.jsonl here; the meter reads it
+# The deadline (epoch seconds; the earlier of --deadline / --max-minutes and an inherited FHC_DEADLINE): both meters
+# (hooks/meter.py, the proxy) read it, and fhc-sub passes the environment on, so a sub-session inherits it.
+if [ -n "$DEADLINE" ]; then export FHC_DEADLINE="$DEADLINE"; fi
 
 # Stock setup: a --model named in FHC_STOCK_MODELS (default "sonnet"; empty = off) runs stock Claude Code
 # (hooks/stock_models.py). Decided only from an explicit --model passed to claude (the last one counts).
@@ -121,6 +135,13 @@ STOCK=0
 if [ -n "$STOCK_MODEL" ]; then
   STOCK=1
   echo "fhc: model $STOCK_MODEL is in FHC_STOCK_MODELS: running stock Claude Code (no FreeHand prompt, tools or meter); FHC_STOCK_MODELS= (empty) turns this off" >&2
+  if [ "$DEADLINE_FLAG" = "1" ]; then
+    echo "fhc: --deadline / --max-minutes has no effect with stock Claude Code (no meter to show it)" >&2
+  fi
+  if [ "$SEE" = "1" ]; then
+    echo "fhc: --see has no effect with stock Claude Code (it has an unrestricted Read tool already)" >&2
+    SEE=0
+  fi
 fi
 
 # --delegate: one level only. A sub-session (FHC_DELEGATE_DEPTH >= 1, set by fhc-sub) never gets it.
@@ -200,8 +221,10 @@ if [ -n "$PROXY_PID" ]; then UPSTREAM="${ORIG_BASE_URL:--}"; fi   # "-" = no bas
 SET_ARGS=(--here "$HERE" --out "$SETTINGS" --output-max "$OUTPUT_MAX" --sid-file "$SID_FILE"
           --proxy-meter "$PROXY_METER" --start-dir "$START_DIR" --user-settings "$USER_SETTINGS_JSON")
 if [ "$STOCK" = "1" ]; then SET_ARGS+=(--stock); fi
+if [ "$SEE" = "1" ]; then SET_ARGS+=(--see); fi
+if [ "$DELEGATE" = "1" ] || [ "$SEE" = "1" ]; then SET_ARGS+=(--inherit "$INHERIT_JSON"); fi
 if [ "$DELEGATE" = "1" ]; then
-  SET_ARGS+=(--delegate --inherit "$INHERIT_JSON" --run-dir "$RUN_DIR" --upstream "$UPSTREAM")
+  SET_ARGS+=(--delegate --run-dir "$RUN_DIR" --upstream "$UPSTREAM")
 fi
 python3 "$HERE/hooks/fhc_settings.py" "${SET_ARGS[@]}" > "$RUN_DIR/settings-out" || exit 2
 G=()
@@ -224,6 +247,7 @@ HANDOFF_FILE="$RUN_DIR/handoff.md"
 PROMPT_ARGS=("$HERE/prompt.md")
 if [ "$PROXY_METER" = "1" ]; then PROMPT_ARGS+=("$TRANSCRIPT"); fi
 if [ "$DELEGATE" = "1" ]; then PROMPT_ARGS+=(--delegate); fi
+if [ "$SEE" = "1" ]; then PROMPT_ARGS+=(--see); fi
 if [ "$HEADLESS" = "1" ]; then
   export FHC_HANDOFF="$HANDOFF_FILE"
   PROMPT_ARGS+=(--handoff)
@@ -232,12 +256,15 @@ if [ -n "$DONE_CMD" ]; then
   PROMPT_ARGS+=(--done "$DONE_CMD")
   if [ "$HEADLESS" = "1" ]; then PROMPT_ARGS+=(--headless); fi
 fi
+if [ -n "$DEADLINE" ]; then PROMPT_ARGS+=(--deadline); fi   # last: see hooks/build_prompt.py
 if [ "$STOCK" = "1" ]; then
   # Stock Claude Code: its own prompt and tools; only the handoff and finish-check paragraphs are appended.
   PROMPT_ARGS=(--stock "${PROMPT_ARGS[@]:1}")
 fi
 PROMPT="$(python3 "$HERE/hooks/build_prompt.py" "${PROMPT_ARGS[@]}")"
-SETUP_ARGS=(--system-prompt "$PROMPT" --tools "Bash")
+TOOLS="Bash"
+if [ "$SEE" = "1" ]; then TOOLS="Bash,Read"; fi   # Read only with its images-only hook (fhc_settings.py --see)
+SETUP_ARGS=(--system-prompt "$PROMPT" --tools "$TOOLS")
 if [ "$STOCK" = "1" ]; then
   SETUP_ARGS=()
   if [ -n "$PROMPT" ]; then SETUP_ARGS=(--append-system-prompt "$PROMPT"); fi

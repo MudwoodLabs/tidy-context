@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOOKS = os.path.join(os.path.dirname(HERE), "hooks")
@@ -28,6 +29,13 @@ U2 = {"input_tokens": 3, "cache_read_input_tokens": 1000, "cache_creation_input_
 
 
 class MeterTest(unittest.TestCase):
+    def setUp(self):
+        # A deadline of the session running these tests (FHC_DEADLINE) would add "| N min left" to every line.
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("FHC_DEADLINE", None)
+
     def write(self, rows):
         fd, path = tempfile.mkstemp(suffix=".jsonl")
         with os.fdopen(fd, "w") as f:

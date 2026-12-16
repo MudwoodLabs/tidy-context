@@ -325,18 +325,40 @@ def resolve_images(obj):
     return obj
 
 
-def format_meter(turn, ctx, total_in, cached, out, cost, minutes, subs=None):
+def env_deadline(env=None):
+    """The run's deadline from FHC_DEADLINE (whole epoch seconds, exported by fhc for --deadline / --max-minutes),
+    or None when it is unset or not a whole number."""
+    v = ((os.environ if env is None else env).get("FHC_DEADLINE") or "").strip()
+    return int(v) if v.isdigit() else None
+
+
+def deadline_text(deadline, now):
+    """The meter's deadline part: "12 min left" (minutes rounded up: 30 s left is "1 min left"), "deadline passed
+    just now" in the first minute after it, then "deadline passed 3 min ago" (rounded down). Nothing enforces the
+    deadline; the model only sees this."""
+    left = deadline - now
+    if left > 0:
+        return f"{-int(-left // 60)} min left"
+    ago = int(-left // 60)
+    return f"deadline passed {ago} min ago" if ago else "deadline passed just now"
+
+
+def format_meter(turn, ctx, total_in, cached, out, cost, minutes, subs=None, deadline=None, now=None):
     """The [harness] meter line, shared with hooks/meter.py. cost None = a model with no price: no cost shown.
     subs = (count, cost or None) of fhc-sub sessions (sub_totals()); shown when count > 0, with the total of this
-    conversation and its sub-sessions when both costs are known."""
+    conversation and its sub-sessions when both costs are known. deadline = epoch seconds (env_deadline()) or None;
+    when set, deadline_text() for `now` (default: the current time) is appended."""
     c = f" | ${cost:.2f} API-equivalent" if cost is not None else ""
     if subs and subs[0]:
         n, sc = subs
         c += f" | subs {n}" + (f" ${sc:.2f}" if sc is not None else "")
         if sc is not None and cost is not None:
             c += f", total ${cost + sc:.2f}"
+    d = ""
+    if deadline is not None:
+        d = " | " + deadline_text(deadline, time.time() if now is None else now)
     return (f"[harness] turn {turn} | context {ctx:,} tokens | total in {total_in:,} "
-            f"(cached {cached:,}) out {out:,}{c} | {minutes:.1f} min elapsed")
+            f"(cached {cached:,}) out {out:,}{c} | {minutes:.1f} min elapsed{d}")
 
 
 def sub_totals(run_dir=None, session=None):
@@ -602,8 +624,10 @@ def repair(sent, sent_src, H):
 def meter_line():
     nudge = (f" | context is large: shorten or remove old tool output in {TRANSCRIPT} that you no longer need"
              if NUDGE > 0 and S["last_ctx"] >= NUDGE else "")
+    now = time.time()
     return format_meter(S["turn"], S["last_ctx"], S["in"], S["cached"], S["out"],
-                        S["cost"] if S["cost_known"] else None, (time.time() - S["t0"]) / 60, sub_totals()) + nudge
+                        S["cost"] if S["cost_known"] else None, (now - S["t0"]) / 60, sub_totals(),
+                        deadline=env_deadline(), now=now) + nudge
 
 
 def add_meter(msgs, note):
