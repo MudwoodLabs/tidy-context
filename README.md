@@ -215,11 +215,19 @@ Settings (environment variables):
 | stock models | `hooks/stock_models.py` | decides from an explicit `--model` whether this run uses stock Claude Code (`FHC_STOCK_MODELS`) |
 | arguments | `hooks/fhc_args.py` | takes fhc's flags and your `--settings` out; finds the prompt words and session flags to drop for a follow-up run |
 | settings | `hooks/fhc_settings.py` | merges your `--settings` with fhc's into one file; with `--delegate` the Bash check and the delegate file |
-| prompt | `prompt.md`, `prompt-transcript.md`, `hooks/build_prompt.py` | FreeHand's prompt (MIT); the transcript paragraph only with `--transcript`; handoff and finish-check paragraphs; the project's instructions |
+| prompt | `prompt.md`, `prompt-transcript.md`, `hooks/build_prompt.py` | FreeHand's prompt (MIT); the transcript paragraph only with `--transcript`; handoff and finish-check paragraphs; the skills list; the project's instructions |
 | meter | `hooks/meter.py` | PostToolUse hook: the `[harness]` line from the session's own JSONL (default); not registered for stock models |
 | session id | `hooks/session_start.py` | SessionStart hook: records the session id for `--done` resumes |
 | harness proxy | `hooks/harness_proxy.py` | only with `--transcript` (or `FHC_USAGE_LOG`): localhost proxy set as `ANTHROPIC_BASE_URL`; see below |
 | status line | `statusline/statusline.py` | model, context %, time, API-equivalent cost, 5-hour and 7-day usage |
+
+Under `--tools Bash` Claude Code does not load its Skill tool, so the model would not learn which skills exist.
+`build_prompt.py` therefore adds a `# Skills` section (not with stock models, where Claude Code lists them): one line
+per skill with its name, description (from the SKILL.md frontmatter, cut at 300 characters) and the SKILL.md's
+absolute path, which the model reads with `cat` when its task matches. It lists `<dir>/<name>/SKILL.md` from your
+skills folder (`$CLAUDE_CONFIG_DIR/skills`, else `~/.claude/skills`) and from each `.claude/skills` between the git
+root and the working directory; a project skill wins a name clash. Skills from plugins are not listed.
+`FHC_SKILLS=0` leaves the section out.
 
 By default no proxy runs. The meter is a PostToolUse hook: after each tool call it reads the session's JSONL
 (Claude Code gives the hook its path), counts each API response once (one response is written as several lines
