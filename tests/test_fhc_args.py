@@ -83,6 +83,16 @@ class ArgsTest(unittest.TestCase):
     def test_env_transcript(self):
         self.assertTrue(p("-p", "x", env={"FHC_TRANSCRIPT": "1"})["transcript"])
 
+    def test_see(self):
+        r = parse(["-p", "--see", "task", "--allowedTools", "Read"], env={})
+        self.assertTrue(r["see"])
+        self.assertEqual(r["pass"], ["-p", "task", "--allowedTools", "Read"])
+        self.assertNotIn("--see", r["inherit"] + r["base"])
+        self.assertFalse(parse(["-p", "task"], env={})["see"])
+        self.assertTrue(parse(["-p", "task"], env={"FHC_SEE": "1"})["see"])
+        self.assertFalse(parse(["-p", "task"], env={"FHC_SEE": "0"})["see"])
+        self.assertEqual(parse(["-p", "--", "--see"], env={})["pass"], ["-p", "--", "--see"])   # prompt text
+
     def test_errors(self):
         for argv in (["--done"], ["--done", ""], ["--done-tries", "x"], ["--done-tries", "0"], ["--done-tries", "1_0"],
                      ["--done-tries", "+2"], ["--done-tries= 3"], ["--done-tries", "3 "], ["--settings"]):
@@ -93,7 +103,7 @@ class ArgsTest(unittest.TestCase):
         out = subprocess.run([sys.executable, os.path.join(HOOKS, "fhc_args.py"), "--done", "true", "-p", "a b"],
                              capture_output=True, env={"PATH": os.environ["PATH"]}, check=True).stdout
         self.assertEqual(out.split(b"\0")[:-1],
-                         [b"0", b"true", b"3", b"1", b"0", b"", b"0", b"[]", b"[]", b"", b"0", b"-1", b"2", b"-p",
+                         [b"0", b"true", b"3", b"1", b"0", b"", b"0", b"[]", b"[]", b"", b"0", b"0", b"-1", b"2", b"-p",
                           b"a b", b"1", b"-p"])
         bad = subprocess.run([sys.executable, os.path.join(HOOKS, "fhc_args.py"), "--done"], capture_output=True)
         self.assertEqual(bad.returncode, 2)

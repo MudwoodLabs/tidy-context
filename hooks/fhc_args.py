@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Split fhc's command line into fhc's own flags and the arguments passed to claude.
 
-fhc's flags: --transcript, --delegate, --done CMD (or --done=CMD), --done-tries N (or --done-tries=N), --deadline
+fhc's flags: --transcript, --delegate, --see, --done CMD (or --done=CMD), --done-tries N (or --done-tries=N), --deadline
 HH:MM (or --deadline=HH:MM), --max-minutes N (or --max-minutes=N). They are removed; every other argument goes to
 claude unchanged and in order. To tell a flag's value from the prompt, claude's flags are walked the way its parser
 (commander) reads them: a flag listed in VALUE takes the next argument, one in VARIADIC takes every following
@@ -36,9 +36,12 @@ the flag's and FHC_DEADLINE's (a parent fhc session exports FHC_DEADLINE, so a s
 the parent's deadline unless its own is earlier); "deadline_flag" is True when a flag gave one. Nothing enforces the
 deadline: the [harness] meter shows the time left (harness_proxy.deadline_text).
 
+--see (or FHC_SEE=1) gives the model the Read tool limited to images (hooks/read_images_only.py); parse() returns it
+in "see". It is not in INHERIT: a --delegate sub-session never gets it (tools/fhc-sub also sets FHC_SEE=0).
+
 Usage: fhc_args.py ARG...   Output, NUL-separated: transcript, done command ("" = none), done tries, headless,
 resuming, user's --session-id ("" = none), delegate, inherit args as a JSON list, user settings values as a JSON
-list, the deadline as whole epoch seconds ("" = none), whether a deadline flag was given ("1"/"0"), the index of
+list, the deadline as whole epoch seconds ("" = none), whether a deadline flag was given ("1"/"0"), see ("1"/"0"), the index of
 "--" in the pass-through list (-1 = none), then a count and that many pass-through args, then a count and that many
 base args. Exit 2 with a message on a bad fhc flag.
 """
@@ -109,6 +112,7 @@ def parse(argv, env=None, now=None):
     own = None                                     # ("--deadline" | "--max-minutes", epoch)
     res = {"deadline": None, "deadline_flag": False,
            "transcript": env.get("FHC_TRANSCRIPT") == "1", "delegate": env.get("FHC_DELEGATE") == "1",
+           "see": env.get("FHC_SEE") == "1",
            "inherit": [], "settings": [], "dashdash": -1, "done": "", "tries": 3, "headless": False,
            "resuming": False, "session_id": "", "model": None, "swapped": [], "pass": [], "base": []}
     passthrough, base = res["pass"], res["base"]
@@ -133,6 +137,10 @@ def parse(argv, env=None, now=None):
             continue
         if a == "--delegate":
             res["delegate"] = True
+            i += 1
+            continue
+        if a == "--see":
+            res["see"] = True
             i += 1
             continue
         if a == "--done" or a.startswith("--done="):
@@ -228,7 +236,7 @@ def main():
               "1" if r["resuming"] else "0", r["session_id"], "1" if r["delegate"] else "0",
               json.dumps(r["inherit"]), json.dumps(r["settings"]),
               "" if r["deadline"] is None else str(r["deadline"]), "1" if r["deadline_flag"] else "0",
-              str(r["dashdash"]),
+              "1" if r["see"] else "0", str(r["dashdash"]),
               str(len(r["pass"]))] + r["pass"] \
         + [str(len(r["base"]))] + r["base"]
     sys.stdout.write("".join(f + "\0" for f in fields))

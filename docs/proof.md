@@ -8,7 +8,7 @@ Python 3 stdlib plus Node with Playwright (only for the visual stage; nothing is
 | File | Purpose |
 | --- | --- |
 | `tools/fhc-prove` | Runs the proof spec on base and change, writes an HTML proof page and `proof.json` |
-| `hooks/read_images_only.py` | PreToolUse hook: the Read tool may open images and nothing else (for a future `fhc --see`) |
+| `hooks/read_images_only.py` | PreToolUse hook: the Read tool may open images and nothing else (used by `fhc --see`) |
 | `tests/test_prove.py`, `tests/prove_fixture.py` | Tests and the toy fixture repository they use |
 
 ## fhc-prove
@@ -148,16 +148,27 @@ Other tools get no output. Input that is not JSON, or that it does not expect (n
 not a string, a relative `file_path` without an absolute string `cwd`, any error while checking) exits 2, a
 blocking error: it never fails open.
 
-Not wired into `fhc`. To use it (the planned `fhc --see` would add Read to `--tools` and this):
+To use it, run `fhc --see` (or set `FHC_SEE=1`), e.g. `fhc --see -p "look at .fhc/proof/<time>/... .png"`.
+fhc then passes `--tools "Bash,Read"` and adds this hook to the settings it passes (after any PreToolUse hooks of
+yours), with `"onFailure": "block"` so a hook that cannot start or times out blocks the Read:
 
 ```json
 {"hooks": {"PreToolUse": [{"matcher": "Read",
-  "hooks": [{"type": "command", "command": "python3 /ABS/PATH/hooks/read_images_only.py"}]}]}}
+  "hooks": [{"type": "command", "command": "python3 \"/ABS/PATH/hooks/read_images_only.py\"",
+             "timeout": 10, "onFailure": "block"}]}]}}
 ```
+
+`--see` refuses to start (exit 2) when hooks would be off (`disableAllHooks` in your `--settings` or any settings
+file Claude Code reads, or `allowManagedHooksOnly` in managed settings), and it has no effect for a model in
+`FHC_STOCK_MODELS`. Without fhc, the JSON above in `--settings` with `--tools Read` does the same.
 
 Checked once live with Claude Code 2.1.340 (`claude -p --tools Read --settings ...`, in
 `bypassPermissions` mode): Read of a `.txt` was blocked with the hook's reason, Read of a `.png`
-returned the image.
+returned the image. Checked again through `fhc --see -p --model haiku` (Claude Code 2.1.310, default
+permission mode, files in the working directory): per the session JSONL, Read of a 1x1 `.png` returned an
+`image/png` block, Read of a `.txt` returned the hook's deny reason as an error and the file's text did not appear in
+the transcript; with an extra user hook on Read that returned `allow` (it ran: it saved its input), the `.txt` Read
+was still denied.
 
 ## Limitations
 

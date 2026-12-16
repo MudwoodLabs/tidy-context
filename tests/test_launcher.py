@@ -2,6 +2,7 @@
 fake `claude` (fake_claude.py) on PATH, so no API calls are made."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import unittest
 TESTS = os.path.dirname(os.path.abspath(__file__))
 FHC = os.path.join(os.path.dirname(TESTS), "fhc")
 sys.path.insert(0, os.path.join(os.path.dirname(TESTS), "hooks"))
-from build_prompt import DEADLINE  # noqa: E402
+from build_prompt import DEADLINE, SEE  # noqa: E402
 
 
 def read(path):
@@ -354,6 +355,97 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("no effect with stock Claude Code", p.stderr)
         self.assertNotIn("--max-minutes", c["argv"])
         self.assertNotIn(DEADLINE, json.dumps(c["argv"]))
+
+    # --see: Read limited to images by hooks/read_images_only.py. CLAUDE_CONFIG_DIR points at an empty folder so
+    # the user's own settings.json cannot decide the outcome.
+    def see(self, *args, **env):
+        env.setdefault("CLAUDE_CONFIG_DIR", os.path.join(self.tmp, "config"))
+        env.setdefault("FHC_STOCK_MODELS", "")
+        return self.fhc(*args, **env)
+
+    def run_hook(self, command, path):
+        """Run a hook command as Claude Code does (shell, JSON on stdin) for a Read of path."""
+        return subprocess.run(command, shell=True, capture_output=True, text=True, timeout=30,
+                              input=json.dumps({"tool_name": "Read", "tool_input": {"file_path": path},
+                                                "cwd": self.work}))
+
+    def test_see_adds_read_and_its_hook(self):
+        png = os.path.join(self.work, "shot.png")
+        with open(png, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n" + b"\0" * 16)
+        text = os.path.join(self.work, "notes.txt")
+        with open(text, "w") as f:
+            f.write("hello\n")
+        for args, env in ((("--see", "-p", "task"), {}), (("-p", "task"), {"FHC_SEE": "1"})):
+            with self.subTest(args=args, env=env):
+                if os.path.exists(self.log):
+                    os.remove(self.log)
+                p, (c,), _ = self.see(*args, **env)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                argv = c["argv"]
+                self.assertNotIn("--see", argv)
+                self.assertEqual(argv[argv.index("--tools") + 1], "Bash,Read")
+                self.assertIn(SEE, argv[1])
+                (group,) = c["settings"]["hooks"]["PreToolUse"]
+                self.assertEqual(group["matcher"], "Read")
+                (hook,) = group["hooks"]
+                self.assertIn("read_images_only.py", hook["command"])
+                self.assertEqual(hook["onFailure"], "block")
+                # The registered command itself: allows the image (no output, exit 0), denies the text file.
+                ok = self.run_hook(hook["command"], png)
+                self.assertEqual((ok.returncode, ok.stdout), (0, ""), ok.stderr)
+                no = self.run_hook(hook["command"], text)
+                self.assertEqual(no.returncode, 0, no.stderr)
+                self.assertEqual(json.loads(no.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_without_see_bash_only(self):
+        p, (c,), _ = self.see("-p", "task")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        argv = c["argv"]
+        self.assertEqual(argv[argv.index("--tools") + 1], "Bash")
+        self.assertEqual(argv.count("--tools"), 1)
+        self.assertNotIn("PreToolUse", c["settings"]["hooks"])
+        self.assertNotIn("read_images_only", json.dumps(c["settings"]))
+        self.assertNotIn(SEE, argv[1])
+
+    def test_see_refused_when_hooks_are_off(self):
+        p, calls, _ = self.see("--see", "-p", "task", "--settings", '{"disableAllHooks": true}')
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(calls, [])
+        self.assertIn("--see refused: disableAllHooks is set in your --settings", p.stderr)
+        # The same from a settings file Claude Code reads by itself (the project's), not just --settings.
+        os.makedirs(os.path.join(self.work, ".claude"))
+        with open(os.path.join(self.work, ".claude", "settings.json"), "w") as f:
+            json.dump({"disableAllHooks": True}, f)
+        p, calls, _ = self.see("-p", "task", FHC_SEE="1")
+        self.assertEqual(p.returncode, 2)
+        self.assertEqual(calls, [])
+        self.assertIn(os.path.join(".claude", "settings.json"), p.stderr)
+
+    def test_see_starts_with_hooks_on(self):
+        # The honest path next to the refusal: disableAllHooks false, or only in a source --setting-sources drops.
+        os.makedirs(os.path.join(self.work, ".claude"))
+        with open(os.path.join(self.work, ".claude", "settings.json"), "w") as f:
+            json.dump({"disableAllHooks": True}, f)
+        p, (c,), _ = self.see("--see", "-p", "task", "--setting-sources", "user",
+                              "--settings", '{"disableAllHooks": false}')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("PreToolUse", c["settings"]["hooks"])
+
+    def test_stock_see_warns_and_changes_nothing(self):
+        p, (plain,), _ = self.fhc("-p", "task", "--model", "sonnet", FHC_STOCK_MODELS="sonnet")
+        os.remove(self.log)
+        p2, (c,), _ = self.fhc("-p", "task", "--see", "--model", "sonnet", FHC_STOCK_MODELS="sonnet")
+        self.assertEqual(p2.returncode, 0, p2.stderr)
+        self.assertIn("--see has no effect with stock Claude Code", p2.stderr)
+        self.assertNotIn("--see has no effect", p.stderr)
+        def same(call):   # the per-run parts (session id, run folder, settings folder) masked
+            sid = call["argv"][call["argv"].index("--session-id") + 1]
+            text = json.dumps([call["argv"], call["settings"]]).replace(sid, "SID")
+            return re.sub(r"fhc-settings\.[A-Za-z0-9]+|runs/[^/\"]+", "X", text)
+        self.assertEqual(same(c), same(plain))
+        self.assertNotIn("--tools", c["argv"])
+        self.assertNotIn("PreToolUse", c["settings"]["hooks"])
 
     def test_bad_flag(self):
         p = subprocess.run([FHC, "--done"], capture_output=True, text=True, cwd=self.work,

@@ -51,6 +51,7 @@ fhc --transcript -p "task"           # FreeHand's editable transcript, through t
 fhc --done "make test" -p "fix the failing test"   # rerun until `make test` passes (3 runs of the check at most)
 fhc --deadline 17:30 -p "task"       # the meter shows the time left until 17:30 (not enforced)
 fhc --max-minutes 45 -p "task"       # the same, 45 minutes from now
+fhc --see -p "check shot.png"        # the Read tool too, for images only
 ```
 
 **Only the newest model of each family runs.** An older `claude-*` id is swapped for the newest one of its family,
@@ -64,8 +65,8 @@ not rewritten, and as with stock routing only an explicit `--model` is seen, not
 **Sonnet runs stock Claude Code by default.** With `--model sonnet` (or a `claude-sonnet-*` id) fhc runs Claude
 Code with its own system prompt and tools instead of the FreeHand setup, and says so in one line on stderr. It keeps
 your `--settings`, the status line, the session-id hook, undo snapshots (with `FHC_SNAPSHOT=1`), the MCP stripping,
-`--done` and the headless handoff (their paragraphs go in with `--append-system-prompt`); `--transcript` and
-`--delegate` are ignored with a note. The list is `FHC_STOCK_MODELS` (default `"sonnet"`); set
+`--done` and the headless handoff (their paragraphs go in with `--append-system-prompt`); `--transcript`,
+`--delegate` and `--see` are ignored with a note. The list is `FHC_STOCK_MODELS` (default `"sonnet"`); set
 `FHC_STOCK_MODELS=` (empty) to run every model in the FreeHand setup. Haiku, Opus and a run without `--model` use
 the FreeHand setup. Only an explicit `--model` counts: a model chosen in settings, by `ANTHROPIC_MODEL` or with
 `/model` is not checked. Why: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet
@@ -92,7 +93,7 @@ Checked here only by imitating the panel's launch (stream-json on stdin, `--prin
 extension, its permission prompts, `/` commands and history list, and whether the panel passes `--model` (if it
 passes a Sonnet model, the panel runs stock Claude Code, as above).
 
-fhc's own flags (`--transcript`, `--done CMD`, `--done-tries N`, `--delegate`, `--deadline HH:MM`,
+fhc's own flags (`--transcript`, `--done CMD`, `--done-tries N`, `--delegate`, `--see`, `--deadline HH:MM`,
 `--max-minutes N`, each value flag also as `--flag=VALUE`) are removed before the rest goes to
 `claude` unchanged. They may appear anywhere before a `--`; fhc's own `--session-id` is also put before a `--`.
 
@@ -153,6 +154,20 @@ note, sent on stdin. A `--done` check applies to the last session. At most `FHC_
 run; past that the note is kept but not started. Interactive sessions get neither the paragraph nor `$FHC_HANDOFF`
 (there `/clear` does the same job, and fhc does not stop a running session from a hook).
 
+### Looking at images: `--see` (opt-in)
+
+With only Bash the model cannot see an image (a screenshot from `tools/fhc-prove`, say). `fhc --see` (or
+`FHC_SEE=1`) passes `--tools "Bash,Read"` instead of `--tools "Bash"`, registers `hooks/read_images_only.py` as a
+PreToolUse hook on Read (with `"onFailure": "block"`, so a hook that fails to start, crashes or times out blocks the
+Read), and adds one prompt paragraph after "Tool: Bash." saying Read is for png, jpg, gif and webp files only. The
+hook denies every other Read (by extension and by the file's first bytes), so source files are still read with
+Bash; without `--see` the prompt and tools are unchanged. Since the hook is all that limits Read, `--see` refuses to
+start (exit 2) when `disableAllHooks` is set in your `--settings` or in any settings file Claude Code reads, or
+`allowManagedHooksOnly` in managed settings. Another hook of yours that returns `allow` for Read does not override
+the deny (Claude Code's hook docs: deny > defer > ask > allow; also tried live once). Not a security boundary: the
+model can read any file with Bash anyway; this only keeps Read to images. No effect with a stock model
+(`FHC_STOCK_MODELS`, which has Read already); a `--delegate` sub-session does not get it.
+
 ### Sub-sessions: `--delegate` (opt-in)
 
 fhc has no Agent tool, so the model cannot hand work to another model. `fhc --delegate` (or `FHC_DELEGATE=1`)
@@ -190,7 +205,7 @@ session that itself runs stock ignores `--delegate`.
 - One level: the sub runs with `FHC_DELEGATE_DEPTH=1` and gets no `--delegate`; `fhc-sub` refuses when that is set,
   when the delegate file is not a parent's (`depth` 0), or when an `fhc-sub` process is among its ancestors
   (`/proc` on Linux, `ps` elsewhere).
-- The sub runs in the parent's starting directory with `FHC_SNAPSHOT=0`, no `--transcript`, and the API base URL
+- The sub runs in the parent's starting directory with `FHC_SNAPSHOT=0`, no `--transcript`, no `--see`, and the API base URL
   the parent had before its own proxy (so a usage-logging proxy in front counts sub calls). It is stopped after `FHC_SUB_TIMEOUT` seconds (default 900): SIGTERM
   to its process group, then SIGKILL to whatever is left of the group after 5 s (a child that ignores SIGTERM too).
 - Output: the result text on stdout, `[sub] model … cost $… turns … time … setup fhc|stock` on stderr, and a row in
@@ -209,6 +224,7 @@ Settings (environment variables):
 | `FHC_COMPACT=1` | off | keep Claude Code's automatic compaction (FreeHand's default is off). FreeHand setup only: stock models keep compaction anyway |
 | `FHC_MCP=1` | off | load your MCP servers' tools. Off by default (fhc passes `--strict-mcp-config`, plus `--no-chrome --disallowedTools "mcp__*"`, since some servers survive `--strict-mcp-config` (Chrome, the VS Code panel's, plugin servers). With `--mcp-config` only Chrome's tools are denied; `--chrome` keeps Chrome): FreeHand has none, and Claude Code's `--tools` does not remove them; on one machine they were 181 tools, about 70K tokens on every request (Claude Code's `/context`). Servers named with `--mcp-config` load either way |
 | `FHC_TRANSCRIPT=1` | off | same as `--transcript`: run the proxy with the editable transcript |
+| `FHC_SEE=1` | off | same as `--see`: the Read tool, limited to images |
 | `FHC_NO_PROXY=1` | off | never start the proxy, even for `--transcript` or `FHC_USAGE_LOG` (no proxy is already the default) |
 | `FHC_USAGE_LOG=FILE` | off | log every API call's usage; without `--transcript` this starts the proxy in pass-through mode (changes nothing) |
 | `FHC_MAX_HANDOFFS=N` | 5 | cap on handoffs in one fhc run (a whole number; anything else: exit 2) |
@@ -326,8 +342,8 @@ the change (default: `HEAD` against your working tree; your checkout, index and 
 It passes (exit 0) only if the targeted test fails on base and passes on the change, the full suite
 passes, and the demo ran on both sides. The result is `.fhc/proof/<time>/index.html`: the verdict,
 test logs, and base and change screenshots side by side per step, with a short video of each.
-Screenshots must only show seeded or fake data. `hooks/read_images_only.py` is a Read hook that
-allows images only, for a planned `fhc --see`; it is not used by `fhc` yet. Details: `docs/proof.md`.
+Screenshots must only show seeded or fake data. `fhc --see` lets the model look at the
+screenshots with Read (images only, `hooks/read_images_only.py`). Details: `docs/proof.md`.
 
 ## Measurements
 

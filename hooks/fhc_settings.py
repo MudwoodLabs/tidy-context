@@ -23,8 +23,17 @@ and refuses to start (exit 2) when the parent's Bash is restricted (see bash_res
 FHC_DELEGATE_ANYWAY=1: fhc-sub is no security boundary, and within one user account a model that may run fhc-sub
 can, with enough effort, give a sub-session anything the account allows.
 
+With --see (fhc --see) fhc's part also has a PreToolUse hook on Read, hooks/read_images_only.py, with
+"onFailure": "block" (a hook that cannot start, crashes or times out blocks the Read instead of letting it through;
+Claude Code 2.1.295 or later). That hook is the only thing keeping Read to images, so --see refuses to start (exit 2)
+when Claude Code would not run it: disableAllHooks set (to anything but false) in your --settings or in any settings
+file Claude Code reads (managed, local, project, user, as --setting-sources allows; any one is enough, whatever the
+precedence), or allowManagedHooksOnly in managed settings (which blocks hooks from --settings). Another PreToolUse
+hook that returns "allow" does not override it: Claude Code's hook docs give deny > defer > ask > allow.
+
 Usage: fhc_settings.py --here DIR --out FILE --output-max N --sid-file FILE --proxy-meter 0|1 --start-dir DIR
-                       --user-settings JSON_LIST [--stock] [--delegate --inherit JSON_LIST --run-dir DIR --upstream URL|-|""]
+                       --user-settings JSON_LIST [--stock] [--see] [--inherit JSON_LIST]
+                       [--delegate --run-dir DIR --upstream URL|-|""]
 --stock (a model in FHC_STOCK_MODELS): fhc's part has no meter hook and no bashOutputMaxChars.
 Prints, NUL-separated: the effective bashOutputMaxChars ("" = none, stock only), the delegate file ("" = none), the token ("" = none).
 """
@@ -100,8 +109,9 @@ def merge_with_fhc(user, fhc):
     return out
 
 
-def fhc_own(here, limit, sid_file, proxy_meter, stock=False):
-    """fhc's own settings. stock (a model in FHC_STOCK_MODELS): no meter hook and no bashOutputMaxChars."""
+def fhc_own(here, limit, sid_file, proxy_meter, stock=False, see=False):
+    """fhc's own settings. stock (a model in FHC_STOCK_MODELS): no meter hook and no bashOutputMaxChars.
+    see (fhc --see): the PreToolUse hook that limits Read to images."""
     def cmd(rel, *args):
         return " ".join(["python3", json.dumps(here + "/" + rel)] + [json.dumps(a) for a in args])
     hooks = {"SessionStart": [{"hooks": [{"type": "command", "command": cmd("hooks/session_start.py", sid_file),
@@ -115,6 +125,10 @@ def fhc_own(here, limit, sid_file, proxy_meter, stock=False):
         snap = [{"hooks": [{"type": "command", "command": cmd("hooks/snapshot.py"), "timeout": 60}]}]
         hooks["UserPromptSubmit"] = snap
         hooks["Stop"] = snap
+    if see:
+        hooks["PreToolUse"] = [{"matcher": "Read", "hooks": [{"type": "command",
+                                                             "command": cmd("hooks/read_images_only.py"),
+                                                             "timeout": 10, "onFailure": "block"}]}]
     own = {"statusLine": {"type": "command", "command": cmd("statusline/statusline.py")}, "hooks": hooks}
     if not stock:
         own["bashOutputMaxChars"] = limit
@@ -239,6 +253,18 @@ def bash_restriction(inherit, user, start_dir, config_dir):
     return None
 
 
+def see_refusal(inherit, user, start_dir, config_dir):
+    """None if Claude Code will run fhc's hooks, else why not (for --see, whose Read hook must run)."""
+    sources = [("your --settings", user)] + file_settings(inherit, start_dir, config_dir)
+    for where, d in sources:
+        if d.get("disableAllHooks") not in (None, False):
+            return f"disableAllHooks is set in {where}"
+    for where, d in sources:
+        if "managed-settings" in where and d.get("allowManagedHooksOnly") not in (None, False):
+            return f"allowManagedHooksOnly is set in {where}, which blocks fhc's hooks"
+    return None
+
+
 DELEGATE_EXPLAIN = ("Allowing the model to run fhc-sub is equivalent to allowing it to run claude: a determined "
                     "model can give a sub-session any permissions your account allows. Use --delegate only when "
                     "the session may already run arbitrary commands (e.g. --allowedTools Bash, or auto mode). "
@@ -263,6 +289,7 @@ def main(argv=None):
     ap.add_argument("--user-settings", default="[]")
     ap.add_argument("--delegate", action="store_true")
     ap.add_argument("--stock", action="store_true")
+    ap.add_argument("--see", action="store_true")
     ap.add_argument("--inherit", default="[]")
     ap.add_argument("--run-dir", default="")
     ap.add_argument("--upstream", default="")
@@ -273,7 +300,14 @@ def main(argv=None):
         if user.get("disableAllHooks") is True:
             print("fhc: your --settings sets disableAllHooks, which also turns off fhc's own hooks: no meter line, "
                   "no session-id record, and no undo snapshots even with FHC_SNAPSHOT=1.", file=sys.stderr)
-        final = merge_with_fhc(user, fhc_own(a.here, a.output_max, a.sid_file, a.proxy_meter == "1", a.stock))
+        config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+        if a.see:
+            why = see_refusal(json.loads(a.inherit), user, a.start_dir, config_dir)
+            if why:
+                raise SettingsError(f"--see refused: {why}. With hooks off, Read would not be limited to images. "
+                                    "Turn hooks on or run without --see.")
+        final = merge_with_fhc(user, fhc_own(a.here, a.output_max, a.sid_file, a.proxy_meter == "1", a.stock,
+                                             a.see))
         limit = final.get("bashOutputMaxChars")
         if a.stock and limit is None:
             limit = ""                         # stock Claude Code: fhc sets no output limit
@@ -282,7 +316,6 @@ def main(argv=None):
         dfile = token = ""
         if a.delegate:
             inherit = json.loads(a.inherit)
-            config_dir = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
             why = bash_restriction(inherit, user, a.start_dir, config_dir)
             if why and os.environ.get("FHC_DELEGATE_ANYWAY") != "1":
                 raise SettingsError(f"--delegate refused: {why}. {DELEGATE_EXPLAIN}")

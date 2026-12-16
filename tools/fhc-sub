@@ -26,7 +26,8 @@ The sub-session is `fhc -p --model M --output-format json` plus exactly the pare
 goes on stdin. fhc-sub takes no flag but --model, refuses a parent that ran with bypassPermissions or
 --dangerously-skip-permissions (or an unknown mode or flag in the list), and adds no permission mode of its own:
 when the parent named none, the sub's mode comes from the same settings as the parent's. Other settings for the
-sub: FHC_SNAPSHOT=0 (the parent snapshots the folder), no --transcript, no --delegate, and ANTHROPIC_BASE_URL as
+sub: FHC_SNAPSHOT=0 (the parent snapshots the folder), no --transcript, no --delegate, no --see (FHC_SEE=0: a
+sub works on text; the parent looks at images itself), and ANTHROPIC_BASE_URL as
 the parent had it before its own proxy (a usage-logging proxy in front then counts sub-sessions).
 
 The sub-session is stopped after FHC_SUB_TIMEOUT seconds (default 900): SIGTERM to its process group, then SIGKILL
@@ -346,7 +347,8 @@ def main():
     sub_env = {k: v for k, v in env.items()
                if k not in ("FHC_DELEGATE_FILE", "FHC_DELEGATE_TOKEN", "FHC_DELEGATE_PERMISSIONS",
                             "FHC_DELEGATE_DIR", "FHC_DELEGATE_UPSTREAM", "FHC_RUN_DIR", "FHC_HANDOFF")}
-    sub_env.update(FHC_DELEGATE="0", FHC_DELEGATE_DEPTH=str(depth + 1), FHC_SNAPSHOT="0", FHC_TRANSCRIPT="0")
+    sub_env.update(FHC_DELEGATE="0", FHC_DELEGATE_DEPTH=str(depth + 1), FHC_SNAPSHOT="0", FHC_TRANSCRIPT="0",
+                   FHC_SEE="0")
     up = delegate.get("upstream")
     if up == "-":
         sub_env.pop("ANTHROPIC_BASE_URL", None)

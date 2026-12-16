@@ -18,9 +18,12 @@ adding it here then sent it twice.) So only the file Claude Code leaves out is a
 files (docs/usage.md): each directory's AGENTS.md, from the filesystem root down to the working directory.
 With --stock (a model in FHC_STOCK_MODELS, hooks/stock_models.py) it prints only the handoff and finish-check
 paragraphs, which fhc passes with --append-system-prompt to stock Claude Code; empty output = nothing to append.
-Usage: build_prompt.py PROMPT_MD [TRANSCRIPT_PATH] [--delegate] [--handoff] [--done CMD] [--headless] [--deadline]
+With --see (fhc --see: Read limited to images by hooks/read_images_only.py) SEE goes right after prompt.md's
+"Tool: Bash." paragraph, which would otherwise say there are no other tools; without --see the prompt is unchanged.
+Usage: build_prompt.py PROMPT_MD [TRANSCRIPT_PATH] [--see] [--delegate] [--handoff] [--done CMD] [--headless] [--deadline]
        build_prompt.py --stock [--handoff] [--done CMD] [--headless]
   TRANSCRIPT_PATH  include the editable-transcript paragraph (proxy on); omitted = hook meter, no transcript
+  --see            include SEE after the "Tool: Bash." paragraph
   --delegate       include the sub-session paragraph (fhc-sub)
   --handoff        include the handoff paragraph ($FHC_HANDOFF)
   --done CMD       include the finish-check paragraph; with --headless it says a failure resumes the session
@@ -38,6 +41,22 @@ HANDOFF = ("To continue in a fresh context, write a self-contained note to the f
 
 DEADLINE = ("This session has a deadline. The [harness] line shows how many minutes are left; the deadline is "
             "not enforced.")
+
+
+SEE = ("One exception: the Read tool is available for image files only (png, jpg, gif, webp), so you can look at "
+       "screenshots and other images. Read refuses any other file; everything else goes through Bash.")
+TOOL_PARAGRAPH = "Tool: Bash."   # the start of the prompt.md paragraph SEE follows
+
+
+def add_see(prompt):
+    """prompt with SEE as its own paragraph after the one starting TOOL_PARAGRAPH; an error if there is none."""
+    start = prompt.find("\n\n" + TOOL_PARAGRAPH)
+    if start < 0:
+        raise SystemExit(f"build_prompt.py: --see needs a paragraph starting {TOOL_PARAGRAPH!r} in the prompt")
+    end = prompt.find("\n\n", start + 2)
+    if end < 0:
+        end = len(prompt)
+    return prompt[:end] + "\n\n" + SEE + prompt[end:]
 
 
 def done_paragraph(cmd, headless):
@@ -154,6 +173,7 @@ def main():
     ap.add_argument("prompt_md", nargs="?")
     ap.add_argument("transcript", nargs="?")
     ap.add_argument("--delegate", action="store_true")
+    ap.add_argument("--see", action="store_true")
     ap.add_argument("--handoff", action="store_true")
     ap.add_argument("--done")
     ap.add_argument("--headless", action="store_true")
@@ -180,6 +200,8 @@ def main():
         prompt = prompt.replace("{transcript_section}\n\n", "").replace("{transcript_section}", "")
         prompt = prompt.replace("{meter_when}", "After each tool call")
     prompt = prompt.rstrip()
+    if a.see:
+        prompt = add_see(prompt)
     if a.delegate:
         try:
             timeout = int(os.environ.get("FHC_SUB_TIMEOUT") or 900)

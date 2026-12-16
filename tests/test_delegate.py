@@ -166,6 +166,18 @@ class LauncherDelegateTest(Base):
         (row,) = read_jsonl(os.path.join(parent["env"]["FHC_RUN_DIR"], "sub-usage.jsonl"))
         self.assertEqual(row["parent_session"], parent["argv"][parent["argv"].index("--session-id") + 1])
 
+    def test_sub_does_not_inherit_see(self):
+        # --see (and FHC_SEE=1 in the environment) stays with the parent: the sub gets --tools Bash and no Read hook.
+        p, calls = self.fhc("--delegate", "--see", "-p", "task", "--allowedTools", "Bash", FHC_SEE="1",
+                            FHC_DELEGATE_ANYWAY="1", FHC_STOCK_MODELS="", FAKE_BASH="fhc-sub --model haiku x")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        sub = next(c for c in calls if c["env"].get("FHC_DELEGATE_DEPTH") == "1")
+        parent = next(c for c in calls if c["env"].get("FHC_DELEGATE_DEPTH") == "0")
+        self.assertEqual(parent["argv"][parent["argv"].index("--tools") + 1], "Bash,Read")
+        self.assertEqual(sub["argv"][sub["argv"].index("--tools") + 1], "Bash")
+        self.assertNotIn("PreToolUse", sub["settings"]["hooks"])
+        self.assertEqual(sub["env"].get("FHC_SEE"), "0")
+
     def test_sub_inherits_deadline(self):
         # FHC_DEADLINE goes through fhc-sub's environment to the sub's fhc, which keeps it (no flag of its own).
         p, calls = self.fhc("--delegate", "--max-minutes", "30", "-p", "task", "--allowedTools", "Bash",

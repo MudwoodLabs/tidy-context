@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """PreToolUse hook for the Read tool: let the model look at images and nothing else.
 
-Meant for a future opt-in `fhc --see` (not wired into fhc): with Read limited to
-images the model can inspect screenshots (e.g. from fhc-prove) without Read becoming
-a second way to read source files.
+Used by the opt-in `fhc --see` (also FHC_SEE=1; registered by hooks/fhc_settings.py):
+with Read limited to images the model can inspect screenshots (e.g. from fhc-prove)
+without Read becoming a second way to read source files.
 
 A path is allowed only if BOTH its extension is png/jpg/jpeg/gif/webp AND the file's
 first bytes are that image format's signature. Everything else (text, PDF, notebooks,

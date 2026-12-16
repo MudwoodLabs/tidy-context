@@ -219,5 +219,50 @@ class SkillsTest(unittest.TestCase):
         self.assertNotIn("abovegit", out)
 
 
+
+class SeeTest(unittest.TestCase):
+    """--see: one paragraph after prompt.md's "Tool: Bash." paragraph; without it the prompt is unchanged."""
+
+    def build(self, *args):
+        with tempfile.TemporaryDirectory() as t:
+            env = dict(os.environ, HOME=t, FHC_SKILLS="0")
+            env.pop("CLAUDE_CONFIG_DIR", None)
+            return subprocess.run([sys.executable, SCRIPT, *args], cwd=t, env=env, capture_output=True, text=True,
+                                  check=True).stdout
+
+    def test_paragraph_only_with_see(self):
+        sys.path.insert(0, os.path.join(ROOT, "hooks"))
+        from build_prompt import SEE
+        md = os.path.join(ROOT, "prompt.md")
+        with open(md, encoding="utf-8") as f:
+            source = f.read()
+        for extra in ([], ["/x/transcript.json", "--delegate", "--handoff", "--done", "make test", "--headless",
+                           "--deadline"]):
+            with self.subTest(extra=extra):
+                plain = self.build(md, *extra)
+                seen = self.build(md, *extra, "--see")
+                self.assertNotIn(SEE, plain)
+                self.assertEqual(seen.count(SEE), 1)
+                self.assertEqual(seen.replace("\n\n" + SEE, "", 1), plain)   # the only difference
+                tool_par = next(par for par in source.split("\n\n") if par.startswith("Tool: Bash."))
+                self.assertIn(tool_par + "\n\n" + SEE + "\n\n", seen)       # right after the Tool paragraph
+        # Without --see the prompt is prompt.md with its slots filled: nothing else was added.
+        expected = source.replace("{transcript_section}\n\n", "").replace("{meter_when}", "After each tool call")
+        self.assertEqual(self.build(md), expected.rstrip() + "\n")
+
+    def test_see_ignored_with_stock(self):
+        self.assertEqual(self.build("--stock", "--handoff", "--see"), self.build("--stock", "--handoff"))
+
+    def test_see_needs_the_tool_paragraph(self):
+        with tempfile.TemporaryDirectory() as t:
+            md = os.path.join(t, "prompt.md")
+            with open(md, "w") as f:
+                f.write("Intro.\n\nNo tool paragraph here.\n")
+            r = subprocess.run([sys.executable, SCRIPT, md, "--see"], cwd=t, capture_output=True, text=True,
+                               env=dict(os.environ, HOME=t, FHC_SKILLS="0"))
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--see needs a paragraph", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
