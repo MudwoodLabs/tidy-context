@@ -249,7 +249,7 @@ class ConfigTest(Base):
 
 
 class SecretTest(Base):
-    SECRET = "sk-test-0123456789abcdef"
+    SECRET = "fake" + "-value-" + "123"   # built at runtime so it does not look like a key to secret scanners
 
     def test_env_values_never_printed(self):
         self.user_servers({"fake": self.spec(env={"SECRET_TOKEN": self.SECRET})})
