@@ -35,6 +35,8 @@
 #   fhc job start [--name N] [--log FILE] -- CMD...   start CMD in the background (one argument: bash -c), output to
 #                         a log in the run directory; the meter says "| running: N" and, once, "| ended: N exit C (T)"
 #   fhc job list          the jobs of this run and their state
+#   fhc mcp list [SERVER] / fhc mcp call SERVER TOOL ['{json}']   reach a configured MCP server from Bash without
+#                         loading its tools into the session (tools/fhc-mcp; permissions.deny mcp__ rules refuse)
 #   fhc --wait [SECONDS]  return when a tracked job or fhc-sub sub-session ends or SECONDS pass (default 100, at most
 #                         600); exit 0 either way, 2 outside an fhc session. `cmd &` jobs are not tracked.
 #
@@ -52,6 +54,8 @@
 #   FHC_PANEL=1               set by tools/fhc-vscode: a person drives the session (no handoff, no resume loop)
 #   FHC_MCP=1                 load your MCP servers' tools (off by default: FreeHand has none; they can be tens of
 #                             thousands of tokens per request). Servers named with --mcp-config load either way.
+#   FHC_MCP_PROMPT=1          add the prompt sentence about `fhc mcp list` / `fhc mcp call` (tools/fhc-mcp) in the
+#                             FreeHand setup, when at least one MCP server is configured for the folder (opt-in)
 #   FHC_COMPACT=1             keep Claude Code's automatic compaction (FreeHand's default is off)
 #   FHC_TRANSCRIPT=1          same as --transcript
 #   FHC_NO_PROXY=1            never start the proxy (the default already starts none, unless --transcript or
@@ -88,9 +92,11 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 # Background jobs (hooks/jobs.py), for the model inside an fhc session: `fhc job start -- CMD`, `fhc job list`,
-# `fhc --wait [SECONDS]`. Only as the first argument; nothing else runs, no run directory is made.
+# `fhc --wait [SECONDS]`; and `fhc mcp list|call` (tools/fhc-mcp). Only as the first argument; nothing else runs,
+# no run directory is made.
 case "${1:-}" in
   job|--wait) exec python3 "$HERE/hooks/jobs.py" "$@" ;;
+  mcp) shift; exec python3 "$HERE/tools/fhc-mcp" "$@" ;;   # `fhc mcp list|call`: tools/fhc-mcp
 esac
 START_DIR="$(pwd)"
 
@@ -251,6 +257,9 @@ G=()
 while IFS= read -r -d '' x; do G+=("$x"); done < "$RUN_DIR/settings-out"
 rm -f "$RUN_DIR/settings-out"
 OUTPUT_MAX="${G[0]}"
+# `fhc mcp call` (tools/fhc-mcp) reads permissions.deny from this merged file too, so a deny rule given only with
+# --settings still refuses the call.
+export FHC_SETTINGS_FILE="$SETTINGS"
 
 # What fhc-sub (tools/fhc-sub) needs, exported only with --delegate: the delegate file's path and its token (the
 # permission flags themselves are only in the file). Otherwise cleared, so a session started inside a sub-session

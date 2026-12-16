@@ -57,6 +57,9 @@ fhc --delegate --max-budget-usd 2 -p "task"   # $2 shared by this session and it
 fhc job start -- 'make test'         # a tracked background job, output to a log in the run directory
 fhc job list                         # this run's jobs and their state
 fhc --wait 100                       # return when a tracked job or sub-session ends, or after 100 s
+fhc mcp list                         # your configured MCP servers (nothing started)
+fhc mcp list myserver               # one server's tools and their arguments
+fhc mcp call myserver TOOL '{"a": 1}'   # call one tool; its tools are never loaded into the session
 ```
 
 **Only the newest model of each family runs.** An older `claude-*` id is swapped for the newest one of its family,
@@ -167,6 +170,39 @@ Claude Code's shell. Files: `jobs.jsonl` (start and end rows), `job-N.log` and `
 code in `hooks/jobs.py`. fhc puts its own directory first on the session's PATH so `fhc` resolves to itself.
 With no jobs and no sub-sessions the meter line is unchanged.
 
+### MCP servers from Bash: `fhc mcp list`, `fhc mcp call`
+
+fhc keeps MCP tools out of its sessions (see `FHC_MCP` below: their schemas are re-sent with every request).
+`fhc mcp` reaches the same servers from Bash instead (`tools/fhc-mcp`, python3 stdlib):
+`fhc mcp list` prints the configured servers without starting any; `fhc mcp list SERVER` starts it and prints its
+tools with their arguments; `fhc mcp call SERVER TOOL ['{json}']` calls one tool and prints its result. Each command
+starts the server, does the MCP handshake (protocol `2025-06-18`), sends one request and stops the server's whole
+process group; no daemon, so a server that keeps state (a browser) starts fresh every time. Options: `--timeout S`
+(default 30), `--max-chars N` (default `FHC_OUTPUT_MAX_CHARS`, else `BASH_MAX_OUTPUT_LENGTH`, else 40,000; the full
+output goes to a file), `--mcp-config FILE` (repeatable), `--json`. Text blocks are printed; images, audio and
+binary resources are saved to files (under the run directory in a session) and their paths printed. Exit codes: 0
+done, 1 the tool returned `isError`, 2 usage, configuration or a deny rule, 3 the server failed or timed out.
+
+- **Servers** come from where Claude Code reads them: `~/.claude.json` (user `mcpServers`, then the
+  `projects[<folder>]` entry for this folder or its nearest listed parent), the nearest `.mcp.json` (only servers
+  approved as Claude Code approves them: `enableAllProjectMcpServers` / `enabledMcpjsonServers`, minus
+  `disabledMcpjsonServers`; the project's own `.claude/settings*.json` counts only once the folder is trusted), then
+  `--mcp-config FILE`. Precedence: `--mcp-config` > local > project > user. `${VAR}` and `${VAR:-default}` are
+  expanded. Transports: stdio, and streamable HTTP (`"type": "http"`) without OAuth (a server that answers 401
+  needs Claude Code itself). The older `sse` transport is not supported.
+- **Permissions.** Claude Code's MCP permission rules do not apply to this command: to Claude Code it is a Bash
+  command. fhc applies the deny side itself: a `permissions.deny` or `permissions.ask` rule (an ask refuses: there
+  is nobody to ask) of the form `mcp__*`, `mcp__SERVER`, `mcp__SERVER__*` or `mcp__SERVER__TOOL` in managed
+  settings, `~/.claude/settings*.json`, the project's `.claude/settings*.json` or the session's `--settings`
+  refuses the call (exit 2) before the server starts. Allow rules are not read; your Bash rules still decide whether
+  the model may run `fhc mcp` at all.
+- **Secrets.** Only commands already in your configuration run. `list` shows env and header names, never values,
+  and any configured env or header value (4+ characters) found in a server's output or stderr is printed as
+  `[redacted]`.
+- **Prompt.** With `FHC_MCP_PROMPT=1`, in the FreeHand setup, when at least one approved server is configured for
+  the folder and `FHC_MCP` is not 1, the prompt gets one fixed sentence (no server names) naming `fhc mcp list` and
+  `fhc mcp call`. Opt-in because it is not A/B tested; see the note on prompt sentences under background jobs.
+
 ### Handoff (headless only)
 
 In `-p` runs the prompt says: to continue in a fresh context, write a self-contained note to `$FHC_HANDOFF` and end
@@ -255,6 +291,7 @@ Settings (environment variables):
 | `FHC_STOCK_MODELS` | `sonnet` | models (spaces or commas) that run stock Claude Code instead of the FreeHand setup: no `--system-prompt`, no `--tools Bash`, no meter hook, no fhc Bash output cap (`BASH_MAX_OUTPUT_LENGTH`, `bashOutputMaxChars`), no `DISABLE_AUTO_COMPACT`. An alias (`haiku`, `sonnet`, `opus`) also matches `claude-*` ids of that family; a full `claude-*` id matches only itself; case is ignored. Read from an explicit `--model` only (the last one). Empty (`FHC_STOCK_MODELS=`) turns it off. Reason: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand (one benchmark; Haiku untested there); an internal benchmark showed no significant difference for Haiku, which costs less under fhc |
 | `FHC_COMPACT=1` | off | keep Claude Code's automatic compaction (FreeHand's default is off). FreeHand setup only: stock models keep compaction anyway |
 | `FHC_MCP=1` | off | load your MCP servers' tools. Off by default (fhc passes `--strict-mcp-config`, plus `--no-chrome --disallowedTools "mcp__*"`, since some servers survive `--strict-mcp-config` (Chrome, the VS Code panel's, plugin servers). With `--mcp-config` only Chrome's tools are denied; `--chrome` keeps Chrome): FreeHand has none, and Claude Code's `--tools` does not remove them; on one machine they were 181 tools, about 70K tokens on every request (Claude Code's `/context`). Servers named with `--mcp-config` load either way |
+| `FHC_MCP_PROMPT=1` | off | add the prompt sentence about `fhc mcp` (only when an MCP server is configured for the folder) |
 | `FHC_TRANSCRIPT=1` | off | same as `--transcript`: run the proxy with the editable transcript |
 | `FHC_SEE=1` | off | same as `--see`: the Read tool, limited to images |
 | `FHC_NO_PROXY=1` | off | never start the proxy, even for `--transcript` or `FHC_USAGE_LOG` (no proxy is already the default) |
@@ -440,4 +477,4 @@ Early and small. The harness and raw runs are not published yet, so treat these 
 FreeHand: [github.com/microsoft/FreeHand](https://github.com/microsoft/FreeHand); paper:
 [arXiv 2612.02442](https://arxiv.org/abs/2612.02442). `prompt.md` is adapted from FreeHand's `src/freehand/prompt.md` (commit `67dfee3`), and the meter's price table from
 its `src/freehand/runtime/agent.py`. FreeHand is MIT-licensed, Copyright (c) Microsoft Corporation; its licence is
-in `LICENSE-freehand`. The rest is MIT, Copyright (c) 2026 Mudwood Labs (`LICENSE`).
+in `LICENSE-freehand`. Several features (the skills list, `--deadline`, the shared sub-session budget, background-job notices and `fhc --wait`, `fhc mcp`) follow ideas from claude-freehand ([github.com/vladsh18/claude-freehand](https://github.com/vladsh18/claude-freehand)) and were written here; `servers()` in `tools/fhc-mcp` follows the server-approval rules of its `share/mcp.py` (lines 117-131, commit `b3bd99c`), itself adapted from FreeHand. claude-freehand is MIT-licensed, Copyright (c) 2026 Vlad Shumlin; its licence is in `LICENSE-claude-freehand`. The rest is MIT, Copyright (c) 2026 Mudwood Labs (`LICENSE`).

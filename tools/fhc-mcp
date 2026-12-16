@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""fhc mcp: reach your configured MCP servers from Bash without loading their tools into the session.
+
+    fhc mcp list [--json]                         the configured servers (nothing is started)
+    fhc mcp list SERVER [--json]                  start SERVER and print its tools with their input schemas
+    fhc mcp call SERVER TOOL ['{"json": "args"}']  start SERVER, call TOOL, print the result
+  options: --mcp-config FILE (repeatable)  --timeout SECONDS (default 30)  --max-chars N
+
+fhc denies every MCP tool in its sessions by default (see the MCP_ARGS comment in fhc): their schemas are re-sent
+with every request. This CLI starts one server per command, does the MCP handshake (initialize, then
+notifications/initialized), sends one tools/list or tools/call, prints the result and stops the server (its whole
+process group: SIGTERM, then SIGKILL). No daemon, so a server that keeps state between calls (a browser) starts
+fresh each time.
+
+Servers come from the places Claude Code reads (later wins a name clash): ~/.claude.json "mcpServers" (user scope);
+the project's .mcp.json (the nearest one from the working directory up), only for servers approved the way Claude
+Code approves them (enableAllProjectMcpServers / enabledMcpjsonServers, minus disabledMcpjsonServers, from your
+settings, the ~/.claude.json project entry, or the project's .claude/settings*.json once the folder is trusted);
+~/.claude.json "projects"[<dir>]["mcpServers"] for the working directory or its nearest listed parent (local scope);
+then each --mcp-config FILE. CLAUDE_CONFIG_DIR moves ~/.claude.json and ~/.claude as in Claude Code.
+${VAR} and ${VAR:-default} in command, args, env, url and headers are taken from the environment.
+
+Transports: stdio ("command", "args", "env", "cwd"): JSON-RPC 2.0, one message per line. Streamable HTTP
+("type": "http" with "url" and optional "headers"): urllib POSTs, JSON or text/event-stream answers, the
+Mcp-Session-Id header kept; no OAuth, so a server that answers 401 needs Claude Code itself. "sse" (the older
+transport) is not supported.
+
+Security. The commands run are only the ones already in your MCP configuration. Env and header values are never
+printed: `list` shows env and header names only, and any configured env or header value of 4+ characters that
+appears in a server's output or stderr is replaced by [redacted]. Claude Code's MCP permission rules are not applied
+by Claude Code here (this is a Bash command to it); instead this CLI reads permissions.deny and permissions.ask from
+the settings files (managed, ~/.claude/settings.json and settings.local.json, the project's .claude/settings.json and
+settings.local.json, and FHC_SETTINGS_FILE, the merged --settings of the fhc session) and refuses a call matched by
+mcp__*, mcp__SERVER, mcp__SERVER__* or mcp__SERVER__TOOL (an "ask" rule refuses too: there is nobody to ask).
+A server whose every tool is denied is not started at all. Allow rules are not needed and not read.
+
+Output: text blocks as text; image and audio blocks are saved to files (in $FHC_RUN_DIR when set, else a new temp
+folder) and their paths printed; resources by text or saved blob; structuredContent as JSON when there is no content.
+Output longer than --max-chars (default FHC_OUTPUT_MAX_CHARS, else BASH_MAX_OUTPUT_LENGTH, else 40000) is cut and the
+whole saved to a file whose path is printed.
+
+Exit codes: 0 success; 1 the tool returned isError; 2 usage, configuration or a deny rule; 3 the server failed (could
+not start, protocol error, JSON-RPC error, timeout).
+"""
+import base64
+import fnmatch
+import json
+import mimetypes
+import os
+import re
+import selectors
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+PROTOCOL = "2025-06-18"
+KNOWN_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+CLIENT = {"name": "fhc-mcp", "version": "1"}
+
+
+class Fail(Exception):
+    def __init__(self, msg, code=3):
+        super().__init__(msg)
+        self.code = code
+
+
+def load_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def config_dir():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
+def claude_json():
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        return os.path.join(os.environ["CLAUDE_CONFIG_DIR"], ".claude.json")
+    return os.path.join(os.path.expanduser("~"), ".claude.json")
+
+
+def up_from(cwd):
+    out, d = [], cwd
+    while True:
+        out.append(d)
+        parent = os.path.dirname(d)
+        if parent == d:
+            return out
+        d = parent
+
+
+def servers(cwd, extra_files=()):
+    """{name: (spec, source)} for cwd. Raises Fail(code 2) for an unreadable --mcp-config file."""
+    # The approval rules follow claude-freehand share/mcp.py lines 117-131 (MIT, Copyright (c) 2026 Vlad Shumlin;
+    # LICENSE-claude-freehand), which adapts Microsoft FreeHand (LICENSE-freehand).
+    state = load_json(claude_json())
+    places = up_from(cwd)
+    projects = state.get("projects") if isinstance(state.get("projects"), dict) else {}
+    local = next((projects[p] for p in places if isinstance(projects.get(p), dict)), {})
+    found = {}
+    for name, spec in (state.get("mcpServers") or {}).items():
+        found[name] = (spec, "user (~/.claude.json)")
+    root = next((p for p in places if os.path.isfile(os.path.join(p, ".mcp.json"))), None)
+    if root:
+        approvers = [load_json(os.path.join(config_dir(), "settings.json")),
+                     load_json(os.path.join(config_dir(), "settings.local.json")), local]
+        if local.get("hasTrustDialogAccepted"):
+            approvers += [load_json(os.path.join(root, ".claude", n)) for n in ("settings.json", "settings.local.json")]
+        every = any(a.get("enableAllProjectMcpServers") is True for a in approvers)
+        named = {n for a in approvers for n in (a.get("enabledMcpjsonServers") or [])}
+        off = {n for a in approvers for n in (a.get("disabledMcpjsonServers") or [])}
+        for name, spec in (load_json(os.path.join(root, ".mcp.json")).get("mcpServers") or {}).items():
+            if (every or name in named) and name not in off:
+                found[name] = (spec, "project (.mcp.json)")
+            else:
+                found[name] = ({"unapproved": True}, "project (.mcp.json), not approved in Claude Code")
+    for name, spec in (local.get("mcpServers") or {}).items():
+        found[name] = (spec, "local (~/.claude.json project entry)")
+    for path in extra_files:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            raise Fail(f"fhc mcp: cannot read --mcp-config {path}: {e}", 2)
+        for name, spec in ((data or {}).get("mcpServers") or {}).items():
+            found[name] = (spec, f"--mcp-config {path}")
+    return {str(n): v for n, v in found.items() if isinstance(v[0], dict)}
+
+
+VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
+
+
+def expand(value):
+    if not isinstance(value, str):
+        return str(value)
+    return VAR.sub(lambda m: os.environ.get(m.group(1), m.group(2) if m.group(2) is not None else ""), value)
+
+
+def transport(spec):
+    t = spec.get("type")
+    if spec.get("unapproved"):
+        return "unapproved"
+    if spec.get("command") and t in (None, "stdio"):
+        return "stdio"
+    if spec.get("url") and t in ("http", "streamable-http", None):
+        return "http"
+    return str(t or "unknown")
+
+
+def describe(spec):
+    kind = transport(spec)
+    if kind == "stdio":
+        text = " ".join([str(spec["command"])] + [str(a) for a in spec.get("args") or []])
+    else:
+        text = str(spec.get("url") or "")
+    names = sorted(spec.get("env") or {}) + sorted(spec.get("headers") or {})
+    if names:
+        text += "  (env/headers set: " + ", ".join(names) + ")"
+    return text
+
+
+def secrets(spec):
+    vals = list((spec.get("env") or {}).values()) + list((spec.get("headers") or {}).values())
+    out = set()
+    for v in vals:
+        for x in (str(v), expand(v)):
+            if len(x) >= 4:
+                out.add(x)
+            for part in x.split():   # "Bearer TOKEN": the token alone too
+                if len(part) >= 8:
+                    out.add(part)
+    return sorted(out, key=len, reverse=True)
+
+
+def redact(text, words):
+    for w in words:
+        text = text.replace(w, "[redacted]")
+    return text
+
+
+# ---- deny rules --------------------------------------------------------------------------------------------------
+def settings_files(cwd):
+    files = ["/etc/claude-code/managed-settings.json", "/Library/Application Support/ClaudeCode/managed-settings.json",
+             os.path.join(config_dir(), "settings.json"), os.path.join(config_dir(), "settings.local.json")]
+    for d in reversed(up_from(cwd)):   # the project's .claude folder: cwd and its parents
+        if os.path.join(d, ".claude") != config_dir():
+            files += [os.path.join(d, ".claude", "settings.json"), os.path.join(d, ".claude", "settings.local.json")]
+    if os.environ.get("FHC_SETTINGS_FILE"):
+        files.append(os.environ["FHC_SETTINGS_FILE"])
+    return files
+
+
+def blocking_rules(cwd):
+    """[(rule, kind, file)] for every mcp__ rule under permissions.deny / permissions.ask."""
+    out = []
+    for path in settings_files(cwd):
+        perms = load_json(path).get("permissions")
+        if not isinstance(perms, dict):
+            continue
+        for kind in ("deny", "ask"):
+            for rule in perms.get(kind) or []:
+                if isinstance(rule, str) and rule.strip().startswith("mcp__"):
+                    out.append((rule.strip(), kind, path))
+    return out
+
+
+def norm(name):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
+def rule_hits(rule, server, tool):
+    """Does rule cover mcp__server__tool (tool None: every tool of server)?"""
+    pat = fnmatch.translate(rule.replace("[", "[[]").replace("?", "[?]"))
+    rx = re.compile(pat)
+    for s in {server, norm(server)}:
+        if rx.match(f"mcp__{s}") or rx.match(f"mcp__{s}__*"):
+            return True   # the whole server
+        if tool is not None and rx.match(f"mcp__{s}__{tool}"):
+            return True
+    return False
+
+
+def refused(cwd, server, tool):
+    for rule, kind, path in blocking_rules(cwd):
+        if rule_hits(rule, server, tool):
+            return f"permissions.{kind} rule {rule!r} in {path}"
+    return None
+
+
+# ---- transports --------------------------------------------------------------------------------------------------
+class Stdio:
+    def __init__(self, spec, deadline, words):
+        self.deadline, self.words = deadline, words
+        env = dict(os.environ)
+        env.update({str(k): expand(v) for k, v in (spec.get("env") or {}).items()})
+        argv = [expand(spec["command"])] + [expand(a) for a in spec.get("args") or []]
+        self.err = tempfile.TemporaryFile()
+        try:
+            self.proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err,
+                                         env=env, cwd=expand(spec["cwd"]) if spec.get("cwd") else None,
+                                         start_new_session=True)
+        except OSError as e:
+            raise Fail(f"fhc mcp: cannot start {argv[0]}: {e.strerror or e}")
+        self.sel = selectors.DefaultSelector()
+        self.sel.register(self.proc.stdout, selectors.EVENT_READ)
+        self.buf = b""
+
+    def send(self, msg):
+        try:
+            self.proc.stdin.write(json.dumps(msg).encode() + b"\n")
+            self.proc.stdin.flush()
+        except OSError:
+            raise Fail("fhc mcp: the server closed its input (exited?)" + self.stderr_tail())
+
+    def receive(self):
+        """The next JSON message from the server; Fail on timeout or exit."""
+        while True:
+            if b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                if not line.strip():
+                    continue
+                try:
+                    return json.loads(line)
+                except ValueError:
+                    raise Fail("fhc mcp: the server wrote a line that is not JSON: "
+                               + redact(line[:200].decode(errors="replace"), self.words))
+            left = self.deadline - time.monotonic()
+            if left <= 0:
+                raise Fail("fhc mcp: timed out waiting for the server (--timeout)")
+            if not self.sel.select(left):
+                continue
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise Fail("fhc mcp: the server exited before answering" + self.stderr_tail())
+            self.buf += chunk
+
+    def stderr_tail(self):
+        try:
+            self.err.seek(0)
+            text = self.err.read()[-2000:].decode(errors="replace").strip()
+        except OSError:
+            return ""
+        return ("\nserver stderr (last lines):\n" + redact(text, self.words)) if text else ""
+
+    def close(self):
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        for sig, wait in ((signal.SIGTERM, 2), (signal.SIGKILL, 2)):
+            try:
+                os.killpg(self.proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                self.proc.wait(wait)
+                if sig == signal.SIGKILL:
+                    break
+            except subprocess.TimeoutExpired:
+                continue
+        # the leader may be gone while others in its group live on: SIGKILL the group once more
+        try:
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+class Http:
+    def __init__(self, spec, deadline, words):
+        self.url = expand(spec["url"])
+        if not self.url.startswith(("http://", "https://")):
+            raise Fail(f"fhc mcp: unsupported url scheme: {self.url}", 2)
+        self.headers = {str(k): expand(v) for k, v in (spec.get("headers") or {}).items()}
+        self.deadline, self.words, self.session, self.pending = deadline, words, None, []
+
+    def send(self, msg):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise Fail("fhc mcp: timed out (--timeout)")
+        h = dict(self.headers, **{"Content-Type": "application/json",
+                                  "Accept": "application/json, text/event-stream",
+                                  "MCP-Protocol-Version": PROTOCOL})
+        if self.session:
+            h["Mcp-Session-Id"] = self.session
+        req = urllib.request.Request(self.url, data=json.dumps(msg).encode(), headers=h, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=left) as r:
+                self.session = r.headers.get("Mcp-Session-Id") or self.session
+                ctype = r.headers.get("Content-Type", "")
+                body = r.read(50_000_000).decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:
+            hint = " (needs a sign-in: use Claude Code itself)" if e.code in (401, 403) else ""
+            raise Fail(f"fhc mcp: HTTP {e.code} from the server{hint}")
+        except (urllib.error.URLError, OSError) as e:
+            raise Fail(f"fhc mcp: cannot reach the server: {redact(str(e), self.words)}")
+        if "text/event-stream" in ctype:
+            for event in body.replace("\r\n", "\n").split("\n\n"):
+                data = "\n".join(l[5:].lstrip() for l in event.split("\n") if l.startswith("data:"))
+                if data.strip():
+                    self.pending.append(json.loads(data))
+        elif body.strip():
+            data = json.loads(body)
+            self.pending.extend(data if isinstance(data, list) else [data])
+
+    def receive(self):
+        if not self.pending:
+            raise Fail("fhc mcp: the server sent no answer")
+        return self.pending.pop(0)
+
+    def stderr_tail(self):
+        return ""
+
+    def close(self):
+        if self.session:   # end the session; failures do not matter
+            h = dict(self.headers, **{"Mcp-Session-Id": self.session})
+            try:
+                urllib.request.urlopen(urllib.request.Request(self.url, headers=h, method="DELETE"), timeout=2).close()
+            except Exception:
+                pass
+
+
+class Session:
+    def __init__(self, spec, timeout, words):
+        deadline = time.monotonic() + timeout
+        kind = transport(spec)
+        if kind == "stdio":
+            self.t = Stdio(spec, deadline, words)
+        elif kind == "http":
+            self.t = Http(spec, deadline, words)
+        else:
+            raise Fail(f"fhc mcp: transport {kind!r} is not supported (stdio and streamable http only)", 2)
+        self.next_id = 0
+
+    def request(self, method, params):
+        self.next_id += 1
+        my_id = self.next_id
+        self.t.send({"jsonrpc": "2.0", "id": my_id, "method": method, "params": params})
+        while True:
+            msg = self.t.receive()
+            if not isinstance(msg, dict):
+                continue
+            if "method" in msg:   # the server asks or tells something
+                if "id" in msg:
+                    if msg["method"] == "ping":
+                        self.t.send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
+                    else:
+                        self.t.send({"jsonrpc": "2.0", "id": msg["id"],
+                                     "error": {"code": -32601, "message": "not supported by fhc mcp"}})
+                continue
+            if msg.get("id") != my_id:
+                continue
+            if "error" in msg:
+                err = msg["error"] if isinstance(msg["error"], dict) else {"message": str(msg["error"])}
+                raise Fail(f"fhc mcp: {method} failed: {err.get('message')} (code {err.get('code')})")
+            return msg.get("result") or {}
+
+    def start(self):
+        hello = self.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": CLIENT})
+        version = hello.get("protocolVersion")
+        if version not in KNOWN_PROTOCOLS:
+            raise Fail(f"fhc mcp: the server speaks MCP protocol {version!r}, which this client does not know")
+        self.t.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def tools(self):
+        out, cursor = [], None
+        for _ in range(100):
+            res = self.request("tools/list", {"cursor": cursor} if cursor else {})
+            out += res.get("tools") or []
+            cursor = res.get("nextCursor")
+            if not cursor:
+                break
+        return out
+
+
+# ---- output ------------------------------------------------------------------------------------------------------
+def out_dir():
+    run = os.environ.get("FHC_RUN_DIR")
+    if run and os.path.isdir(run):
+        d = os.path.join(run, "mcp")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        return d
+    return tempfile.mkdtemp(prefix="fhc-mcp-")
+
+
+def save(data_b64, mime, stem):
+    ext = mimetypes.guess_extension(mime or "") or ".bin"
+    fd, path = tempfile.mkstemp(prefix=stem + "-", suffix=ext, dir=out_dir())
+    with os.fdopen(fd, "wb") as f:
+        f.write(base64.b64decode(data_b64 or "", validate=False))
+    return path
+
+
+def render(result):
+    parts = []
+    for block in result.get("content") or []:
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind == "text":
+            parts.append(str(block.get("text", "")))
+        elif kind in ("image", "audio"):
+            path = save(block.get("data"), block.get("mimeType"), kind)
+            parts.append(f"[{kind} saved: {path} ({block.get('mimeType')})]")
+        elif kind == "resource":
+            res = block.get("resource") or {}
+            if "text" in res:
+                parts.append(str(res["text"]))
+            else:
+                path = save(res.get("blob"), res.get("mimeType"), "resource")
+                parts.append(f"[resource {res.get('uri')} saved: {path}]")
+        elif kind == "resource_link":
+            parts.append(f"[resource link: {block.get('uri')} {block.get('name') or ''}]".rstrip())
+        else:
+            parts.append(json.dumps(block))
+    if not parts and result.get("structuredContent") is not None:
+        parts.append(json.dumps(result["structuredContent"], indent=1))
+    return "\n".join(parts)
+
+
+def emit(text, max_chars):
+    if len(text) > max_chars:
+        fd, path = tempfile.mkstemp(prefix="output-", suffix=".txt", dir=out_dir())
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        text = text[:max_chars] + f"\n[fhc mcp: output cut at {max_chars} of {len(text)} chars; all of it: {path}]"
+    print(text)
+
+
+def default_max():
+    for name in ("FHC_OUTPUT_MAX_CHARS", "BASH_MAX_OUTPUT_LENGTH"):
+        v = os.environ.get(name, "")
+        if v.isdigit() and int(v) > 0:
+            return int(v)
+    return 40000
+
+
+USAGE = ("usage: fhc mcp list [SERVER] [--json] | fhc mcp call SERVER TOOL ['{json args}']\n"
+         "       options: --mcp-config FILE  --timeout SECONDS (default 30)  --max-chars N")
+
+
+def parse(argv):
+    opts = {"files": [], "timeout": 30.0, "max": default_max(), "json": False}
+    pos = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        name, eq, val = a.partition("=")
+        if name in ("--mcp-config", "--timeout", "--max-chars") and a.startswith("--"):
+            if not eq:
+                i += 1
+                if i >= len(argv):
+                    raise Fail(f"fhc mcp: {name} needs a value\n{USAGE}", 2)
+                val = argv[i]
+            try:
+                if name == "--mcp-config":
+                    opts["files"].append(val)
+                elif name == "--timeout":
+                    opts["timeout"] = float(val)
+                    if not opts["timeout"] > 0:
+                        raise ValueError
+                else:
+                    opts["max"] = int(val)
+                    if opts["max"] < 1:
+                        raise ValueError
+            except ValueError:
+                raise Fail(f"fhc mcp: bad value for {name}: {val!r}", 2)
+        elif a == "--json":
+            opts["json"] = True
+        elif a in ("-h", "--help"):
+            print(USAGE)
+            sys.exit(0)
+        else:
+            pos.append(a)
+        i += 1
+    return pos, opts
+
+
+def schema_line(tool):
+    schema = tool.get("inputSchema") or {}
+    props = schema.get("properties") or {}
+    req = set(schema.get("required") or [])
+    args = []
+    for k, v in props.items():
+        t = v.get("type", "any") if isinstance(v, dict) else "any"
+        args.append(f"{k}{'' if k in req else '?'}: {t if isinstance(t, str) else '|'.join(map(str, t))}")
+    return ", ".join(args)
+
+
+def main(argv):
+    pos, opts = parse(argv)
+    if not pos or pos[0] not in ("list", "call"):
+        raise Fail(USAGE, 2)
+    cwd = os.path.realpath(os.getcwd())
+    known = servers(cwd, opts["files"])
+    if pos[0] == "list" and len(pos) == 1:
+        if opts["json"]:
+            print(json.dumps([{"name": n, "transport": transport(s), "source": src} for n, (s, src) in known.items()]))
+            return 0
+        if not known:
+            print("fhc mcp: no MCP servers configured for this folder")
+            return 0
+        for n, (s, src) in sorted(known.items()):
+            why = refused(cwd, n, None)
+            extra = f"  [denied: {why}]" if why else ""
+            print(f"{n}  [{transport(s)}; {src}]  {describe(s) if transport(s) != 'unapproved' else ''}{extra}".rstrip())
+        return 0
+    if (pos[0] == "list" and len(pos) != 2) or (pos[0] == "call" and len(pos) not in (3, 4)):
+        raise Fail(USAGE, 2)
+    server = pos[1]
+    if server not in known:
+        raise Fail(f"fhc mcp: no server named {server!r}; configured: {', '.join(sorted(known)) or 'none'}", 2)
+    spec = known[server][0]
+    if spec.get("unapproved"):
+        raise Fail(f"fhc mcp: {server!r} is in the project's .mcp.json but not approved in Claude Code; "
+                   "approve it there first", 2)
+    tool = pos[2] if pos[0] == "call" else None
+    why = refused(cwd, server, tool)
+    if why:
+        target = f"mcp__{server}__{tool}" if tool else f"every tool of {server!r}"
+        raise Fail(f"fhc mcp: refused: {target} is blocked by {why}", 2)
+    args = {}
+    if pos[0] == "call" and len(pos) == 4:
+        try:
+            args = json.loads(pos[3])
+        except ValueError as e:
+            raise Fail(f"fhc mcp: the arguments are not JSON: {e}", 2)
+        if not isinstance(args, dict):
+            raise Fail("fhc mcp: the arguments must be a JSON object", 2)
+    words = secrets(spec)
+    session = Session(spec, opts["timeout"], words)
+    try:
+        try:
+            session.start()
+            if pos[0] == "list":
+                tools = session.tools()
+            else:
+                result = session.request("tools/call", {"name": tool, "arguments": args})
+        except Fail as e:
+            raise Fail(str(e) + (session.t.stderr_tail() if "stderr" not in str(e) else ""), e.code)
+    finally:
+        session.t.close()
+    if pos[0] == "list":
+        if opts["json"]:
+            emit(redact(json.dumps(tools), words), opts["max"])
+            return 0
+        lines = [f"{server}: {len(tools)} tools (call: fhc mcp call {server} TOOL '{{json args}}')"]
+        for t in tools:
+            desc = " ".join(str(t.get("description") or "").split())
+            if len(desc) > 300:
+                desc = desc[:297] + "..."
+            blocked = refused(cwd, server, t.get("name"))
+            lines.append(f"- {t.get('name')}({schema_line(t)})" + (f"  [denied]" if blocked else ""))
+            if desc:
+                lines.append(f"    {desc}")
+        emit(redact("\n".join(lines), words), opts["max"])
+        return 0
+    text = redact(render(result), words)
+    if opts["json"]:
+        text = redact(json.dumps(result), words)
+    emit(text, opts["max"])
+    if result.get("isError"):
+        print(f"fhc mcp: {server} {tool} returned an error (isError)", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Fail as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(e.code)
+    except KeyboardInterrupt:
+        sys.exit(130)
