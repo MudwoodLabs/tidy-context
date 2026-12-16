@@ -52,6 +52,14 @@ fhc --done "make test" -p "fix the failing test"   # rerun until `make test` pas
 fhc --deadline 17:30 -p "task"       # the meter shows the time left until 17:30 (not enforced)
 fhc --max-minutes 45 -p "task"       # the same, 45 minutes from now
 fhc --see -p "check shot.png"        # the Read tool too, for images only
+fhc --delegate --max-budget-usd 2 -p "task"   # $2 shared by this session and its fhc-sub sub-sessions
+# inside a session (the model runs these from Bash):
+fhc job start -- 'make test'         # a tracked background job, output to a log in the run directory
+fhc job list                         # this run's jobs and their state
+fhc --wait 100                       # return when a tracked job or sub-session ends, or after 100 s
+fhc mcp list                         # your configured MCP servers (nothing started)
+fhc mcp list myserver               # one server's tools and their arguments
+fhc mcp call myserver TOOL '{"a": 1}'   # call one tool; its tools are never loaded into the session
 ```
 
 **Only the newest model of each family runs.** An older `claude-*` id is swapped for the newest one of its family,
@@ -145,6 +153,56 @@ has a deadline. Sub-sessions (`fhc-sub`) and fhc runs started inside the session
 run is given its own deadline, the earlier one wins. It has no effect for models in `FHC_STOCK_MODELS` (stock
 Claude Code has no meter); fhc says so on stderr when you pass the flag there.
 
+### Background jobs: `fhc job start`, `fhc --wait`
+
+The model used to start long commands with `cmd > log 2>&1 &` and poll them with sleep loops. With `FHC_JOBS=1`, in
+the FreeHand setup the prompt has one paragraph (always the same, so it stays in the cached prefix) telling it to
+start them with
+`fhc job start [--name N] [--log FILE] -- CMD...` instead (one CMD argument runs with `bash -c`) and to wait with
+`fhc --wait [SECONDS]` (default 100, capped at 600; past Claude Code's 2-minute default Bash timeout the model has to
+raise the Bash call's timeout). The [harness] meter (hook or proxy) then appends `| running: N` while jobs run and,
+once per job, `| ended: job 1 \`make test\` exit 2 (1m 05s)` on the first line after it ends; fhc-sub
+sub-sessions show the same way (`| ended: sub haiku exit 0 (42s)`). `fhc --wait` returns as soon as one ends (or one
+that ended has not been reported yet), printing its exit code and log, or after the time passes, or at once when
+nothing tracked is running; exit 0 in each case. Outside an fhc session (no `FHC_RUN_DIR`) both commands exit 2.
+The paragraph is opt-in because one added prompt sentence changed Haiku's pass rate on a bench task (13/20 to 4/20 on bigrepo, 2026-12-16); it has not been A/B tested. The commands work without it. Only jobs started through `fhc job start` and fhc-sub sub-sessions are tracked: fhc cannot see `cmd &` jobs in
+Claude Code's shell. Files: `jobs.jsonl` (start and end rows), `job-N.log` and `jobs-told` in the run directory;
+code in `hooks/jobs.py`. fhc puts its own directory first on the session's PATH so `fhc` resolves to itself.
+With no jobs and no sub-sessions the meter line is unchanged.
+
+### MCP servers from Bash: `fhc mcp list`, `fhc mcp call`
+
+fhc keeps MCP tools out of its sessions (see `FHC_MCP` below: their schemas are re-sent with every request).
+`fhc mcp` reaches the same servers from Bash instead (`tools/fhc-mcp`, python3 stdlib):
+`fhc mcp list` prints the configured servers without starting any; `fhc mcp list SERVER` starts it and prints its
+tools with their arguments; `fhc mcp call SERVER TOOL ['{json}']` calls one tool and prints its result. Each command
+starts the server, does the MCP handshake (protocol `2025-06-18`), sends one request and stops the server's whole
+process group; no daemon, so a server that keeps state (a browser) starts fresh every time. Options: `--timeout S`
+(default 30), `--max-chars N` (default `FHC_OUTPUT_MAX_CHARS`, else `BASH_MAX_OUTPUT_LENGTH`, else 40,000; the full
+output goes to a file), `--mcp-config FILE` (repeatable), `--json`. Text blocks are printed; images, audio and
+binary resources are saved to files (under the run directory in a session) and their paths printed. Exit codes: 0
+done, 1 the tool returned `isError`, 2 usage, configuration or a deny rule, 3 the server failed or timed out.
+
+- **Servers** come from where Claude Code reads them: `~/.claude.json` (user `mcpServers`, then the
+  `projects[<folder>]` entry for this folder or its nearest listed parent), the nearest `.mcp.json` (only servers
+  approved as Claude Code approves them: `enableAllProjectMcpServers` / `enabledMcpjsonServers`, minus
+  `disabledMcpjsonServers`; the project's own `.claude/settings*.json` counts only once the folder is trusted), then
+  `--mcp-config FILE`. Precedence: `--mcp-config` > local > project > user. `${VAR}` and `${VAR:-default}` are
+  expanded. Transports: stdio, and streamable HTTP (`"type": "http"`) without OAuth (a server that answers 401
+  needs Claude Code itself). The older `sse` transport is not supported.
+- **Permissions.** Claude Code's MCP permission rules do not apply to this command: to Claude Code it is a Bash
+  command. fhc applies the deny side itself: a `permissions.deny` or `permissions.ask` rule (an ask refuses: there
+  is nobody to ask) of the form `mcp__*`, `mcp__SERVER`, `mcp__SERVER__*` or `mcp__SERVER__TOOL` in managed
+  settings, `~/.claude/settings*.json`, the project's `.claude/settings*.json` or the session's `--settings`
+  refuses the call (exit 2) before the server starts. Allow rules are not read; your Bash rules still decide whether
+  the model may run `fhc mcp` at all.
+- **Secrets.** Only commands already in your configuration run. `list` shows env and header names, never values,
+  and any configured env or header value (4+ characters) found in a server's output or stderr is printed as
+  `[redacted]`.
+- **Prompt.** With `FHC_MCP_PROMPT=1`, in the FreeHand setup, when at least one approved server is configured for
+  the folder and `FHC_MCP` is not 1, the prompt gets one fixed sentence (no server names) naming `fhc mcp list` and
+  `fhc mcp call`. Opt-in because it is not A/B tested; see the note on prompt sentences under background jobs.
+
 ### Handoff (headless only)
 
 In `-p` runs the prompt says: to continue in a fresh context, write a self-contained note to `$FHC_HANDOFF` and end
@@ -167,6 +225,43 @@ start (exit 2) when `disableAllHooks` is set in your `--settings` or in any sett
 the deny (Claude Code's hook docs: deny > defer > ask > allow; also tried live once). Not a security boundary: the
 model can read any file with Bash anyway; this only keeps Read to images. No effect with a stock model
 (`FHC_STOCK_MODELS`, which has Read already); a `--delegate` sub-session does not get it.
+
+### Nested commands and deny rules (on when you have Bash deny rules)
+
+Claude Code applies a deny rule such as `Bash(curl:*)` to the command line it is given, but not to a command inside
+`bash -c "..."`, `sh -c '...'` or `eval "..."`. Probe on Claude Code 2.1.310 (`claude --version`), 2026-12-16, model
+haiku, settings `{"permissions": {"allow": ["Bash"], "deny": ["Bash(curl:*)", "Bash(rm -rf:*)"]}}`, one Bash call
+per command, results read from the session transcript (JSONL):
+
+| Command | stock `claude -p` | `fhc -p` without the hook | `fhc -p` with `hooks/deny_nested.py` |
+|---|---|---|---|
+| (a) `curl --version` | denied | denied | denied (by the hook) |
+| (b) `bash -c "curl --version"` | **ran** | **ran** | denied |
+| (c) `sh -c 'curl --version'` | **ran** | **ran** | denied |
+| (d) `eval "curl --version"` | **ran** | **ran** | denied |
+| (e) `python3 -c "import subprocess; subprocess.run(['curl','--version'])"` | ran | ran | ran (not covered) |
+| (f) `echo ok && curl --version` | denied | denied | denied (by the hook) |
+| (g) `env curl --version` | denied | denied | denied (by the hook) |
+| (h) `$(echo curl) --version` | ran | ran | ran (not covered) |
+
+Claude Code's message was "Permission to use Bash with command ... has been denied."; the hook's is "Your deny rule
+Bash(curl:*) matches `curl --version` inside bash -c. ...". The hook runs before Claude Code's own check, so it
+answers (a), (f) and (g) too.
+
+So when any Bash deny rule is in force at launch (`--disallowedTools`, your `--settings`, or a settings file Claude
+Code reads), fhc registers `hooks/deny_nested.py` as a PreToolUse hook on Bash, with `"onFailure": "block"`, for
+stock models too. It applies your Bash rules to: each command of a list or pipeline (`;` `&` `&&` `|` `||`, new
+lines, `( )`, `if`/`then`/... keywords, `NAME=value` prefixes); the string of `-c` for bash, sh, zsh, dash and ksh
+(also `-lc` and the like); the arguments of `eval`; the command after `env` (and the string of `env -S`); each of
+these inside the others, up to 8 levels; a command word by its basename too (`/usr/bin/curl`). Heredoc bodies are
+data and are skipped. It only denies: it never answers "allow" and never changes the command; a nested command it
+cannot split into words (an unbalanced quote, deeper than 8 levels) is denied, any other unsplittable command is
+left to Claude Code. On by default because it acts only where your own deny rules already say no; `FHC_DENY_NESTED=0`
+turns it off. The rules are read once at launch: a rule added to a settings file during the session is not seen.
+
+**A speed bump, not a sandbox.** Not covered: command substitution (`$(...)`, backticks), inline interpreter code
+(`python3 -c`, `node -e`, ...), a script written to a file and then run, wrappers other than `env` (`sudo`, `xargs`,
+`nohup`, `timeout`, ...), variables, aliases and functions. A model that wants to get round a deny rule can.
 
 ### Sub-sessions: `--delegate` (opt-in)
 
@@ -212,6 +307,16 @@ session that itself runs stock ignores `--delegate`.
   `<run dir>/sub-usage.jsonl` (model, `setup`, usage, Claude Code's `total_cost_usd`, `cost_usd` priced with the meter's
   `usage_cost()` from the sub's session JSONL, `cost_source`, turns, duration, session ids). The meter line adds
   `| subs N $S, total $T`.
+- Shared budget: when the parent has `--max-budget-usd X` (a claude flag fhc passes on unchanged) or
+  `FHC_BUDGET_USD=X` (with both, the smaller), fhc exports `FHC_BUDGET_USD` and `FHC_BUDGET_DIR` (its run
+  directory). Before each sub, `fhc-sub` computes what is left: X minus this run's sessions (priced from their
+  session JSONLs with `usage_cost()`, as the meter does) and the subs in `sub-usage.jsonl`. Nothing left: it says
+  so on stdout and stderr, starts nothing and exits 2. Otherwise the sub gets `--max-budget-usd <left>` (rounded
+  down to 4 decimals), or `fhc-sub --max-budget-usd D` when D is smaller. The meter adds `| budget $X, $R left`.
+  Limits: Claude Code enforces `--max-budget-usd` only in print mode and only on the session's own calls, so an
+  interactive parent is not stopped by it; two subs started at the same moment both see the same amount left (it
+  is checked, not reserved); a session JSONL that cannot be found or a model without a price counts as $0.
+  No budget set: nothing is exported and the sub's arguments and the meter are unchanged.
 - Limits: the model's Bash call has Claude Code's own timeout (2 minutes unless the model asks for more), which
   may cut a long sub-session short (not tested); `fhc-sub` stops the sub on SIGTERM/SIGINT/SIGHUP, but not if it
   is killed with SIGKILL. With handoffs, sub costs are counted per parent session.
@@ -223,6 +328,8 @@ Settings (environment variables):
 | `FHC_STOCK_MODELS` | `sonnet` | models (spaces or commas) that run stock Claude Code instead of the FreeHand setup: no `--system-prompt`, no `--tools Bash`, no meter hook, no fhc Bash output cap (`BASH_MAX_OUTPUT_LENGTH`, `bashOutputMaxChars`), no `DISABLE_AUTO_COMPACT`. An alias (`haiku`, `sonnet`, `opus`) also matches `claude-*` ids of that family; a full `claude-*` id matches only itself; case is ignored. Read from an explicit `--model` only (the last one). Empty (`FHC_STOCK_MODELS=`) turns it off. Reason: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand (one benchmark; Haiku untested there); an internal benchmark showed no significant difference for Haiku, which costs less under fhc |
 | `FHC_COMPACT=1` | off | keep Claude Code's automatic compaction (FreeHand's default is off). FreeHand setup only: stock models keep compaction anyway |
 | `FHC_MCP=1` | off | load your MCP servers' tools. Off by default (fhc passes `--strict-mcp-config`, plus `--no-chrome --disallowedTools "mcp__*"`, since some servers survive `--strict-mcp-config` (Chrome, the VS Code panel's, plugin servers). With `--mcp-config` only Chrome's tools are denied; `--chrome` keeps Chrome): FreeHand has none, and Claude Code's `--tools` does not remove them; on one machine they were 181 tools, about 70K tokens on every request (Claude Code's `/context`). Servers named with `--mcp-config` load either way |
+| `FHC_MCP_PROMPT=1` | off | add the prompt sentence about `fhc mcp` (only when an MCP server is configured for the folder) |
+| `FHC_DENY_NESTED=0` | on | turn off `hooks/deny_nested.py`, which applies your `Bash(...)` deny rules to commands nested in `bash -c`, `sh -c`, `eval`, `env` and command lists (registered only when a Bash deny rule is in force; see "Nested commands and deny rules") |
 | `FHC_TRANSCRIPT=1` | off | same as `--transcript`: run the proxy with the editable transcript |
 | `FHC_SEE=1` | off | same as `--see`: the Read tool, limited to images |
 | `FHC_NO_PROXY=1` | off | never start the proxy, even for `--transcript` or `FHC_USAGE_LOG` (no proxy is already the default) |
@@ -233,6 +340,7 @@ Settings (environment variables):
 | `FHC_OUTPUT_MAX_CHARS` | 40000 | FreeHand setup only: cap on one Bash call's output (Claude Code saves the rest to a file and gives the model its path); a whole number ≥ 1, else exit 2; a `bashOutputMaxChars` in your `--settings` wins |
 | `FHC_DELEGATE=1` | off | same as `--delegate` |
 | `FHC_SUB_TIMEOUT` | 900 | with `--delegate`: seconds before `fhc-sub` stops a sub-session |
+| `FHC_BUDGET_USD` | unset | a spend budget shared by the session and its `fhc-sub` sub-sessions (see Sub-sessions) |
 | `FHC_DELEGATE_ANYWAY=1` | off | with `--delegate`: start even though the session's Bash is restricted (see above) |
 
 ## How it works
@@ -245,6 +353,7 @@ Settings (environment variables):
 | arguments | `hooks/fhc_args.py` | takes fhc's flags and your `--settings` out; finds the prompt words and session flags to drop for a follow-up run |
 | settings | `hooks/fhc_settings.py` | merges your `--settings` with fhc's into one file; with `--delegate` the Bash check and the delegate file |
 | prompt | `prompt.md`, `prompt-transcript.md`, `hooks/build_prompt.py` | FreeHand's prompt (MIT); the transcript paragraph only with `--transcript`; handoff and finish-check paragraphs; the skills list; the project's instructions |
+| budget | `hooks/budget.py` | the family budget: what this run and its sub-sessions spent, what is left for `fhc-sub` and the meter |
 | meter | `hooks/meter.py` | PostToolUse hook: the `[harness]` line from the session's own JSONL (default); not registered for stock models |
 | session id | `hooks/session_start.py` | SessionStart hook: records the session id for `--done` resumes |
 | harness proxy | `hooks/harness_proxy.py` | only with `--transcript` (or `FHC_USAGE_LOG`): localhost proxy set as `ANTHROPIC_BASE_URL`; see below |
@@ -398,6 +507,9 @@ Early and small. The harness and raw runs are not published yet, so treat these 
   start (about 2,000 characters in a test run) and the path of a file with all of it; FreeHand keeps 40,000
   characters, head and tail. An earlier version rewrote commands to cut the middle, but Claude Code's permission
   check then refused every command that was not pre-allowed.
+- Deny rules such as `Bash(curl:*)` are not a sandbox: Claude Code 2.1.310 ran `bash -c "curl ..."`, `eval` and
+  `$(...)` forms past them; `hooks/deny_nested.py` covers some of those forms, not all (see "Nested commands and deny
+  rules").
 - Given up in the FreeHand setup, compared with stock Claude Code: the default prompt's guidance, the dedicated Read/Edit/Grep/Write
   tools, subagents, web tools and MCP tools.
 
@@ -406,4 +518,4 @@ Early and small. The harness and raw runs are not published yet, so treat these 
 FreeHand: [github.com/microsoft/FreeHand](https://github.com/microsoft/FreeHand); paper:
 [arXiv 2612.02442](https://arxiv.org/abs/2612.02442). `prompt.md` is adapted from FreeHand's `src/freehand/prompt.md` (commit `67dfee3`), and the meter's price table from
 its `src/freehand/runtime/agent.py`. FreeHand is MIT-licensed, Copyright (c) Microsoft Corporation; its licence is
-in `LICENSE-freehand`. The rest is MIT, Copyright (c) 2026 Mudwood Labs (`LICENSE`).
+in `LICENSE-freehand`. Several features (the skills list, `--deadline`, the shared sub-session budget, background-job notices and `fhc --wait`, `fhc mcp`) follow ideas from claude-freehand ([github.com/vladsh18/claude-freehand](https://github.com/vladsh18/claude-freehand)) and were written here; `servers()` in `tools/fhc-mcp` follows the server-approval rules of its `share/mcp.py` (lines 117-131, commit `b3bd99c`), itself adapted from FreeHand; in `hooks/deny_nested.py`, `matches()`, `split()` and `check_words()` follow its `share/deny.py` (lines 64-76, 99-123 and 157-185). claude-freehand is MIT-licensed, Copyright (c) 2026 Vlad Shumlin; its licence is in `LICENSE-claude-freehand`. The rest is MIT, Copyright (c) 2026 Mudwood Labs (`LICENSE`).

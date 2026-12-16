@@ -4,10 +4,11 @@
 prompt.md has two slots. {transcript_section} becomes prompt-transcript.md (same folder) with the transcript path
 filled in when the proxy's editable transcript is on, and is dropped otherwise. {meter_when} says when the
 [harness] line comes: after each turn with the proxy, after each tool call with the hook meter (hooks/meter.py).
-With --delegate the sub-session paragraph (prompt-delegate.md, with fhc-sub's time limit from FHC_SUB_TIMEOUT)
+JOBS (background jobs: `fhc job start`, `fhc --wait`; hooks/jobs.py) follows prompt.md (and SEE) when FHC_JOBS=1,
+the same in every such run so it stays in the cached prefix. With --delegate the sub-session paragraph (prompt-delegate.md, with fhc-sub's time limit from FHC_SUB_TIMEOUT)
 follows prompt.md. A handoff paragraph (headless runs) and then the skills list (skills_section; FHC_SKILLS=0
 leaves it out; Claude Code lists skills only through its Skill tool, which --tools Bash does not load) come before
-the project instructions; the --done paragraph, which changes from run to run, and then the deadline sentence
+the project instructions (then MCP, the `fhc mcp` sentence, when a server is configured); the --done paragraph, which changes from run to run, and then the deadline sentence
 (--deadline; only when the run has one) come last so the rest of the prompt stays a stable cacheable prefix.
 
 Under --system-prompt Claude Code still loads the user's memory files (~/.claude/CLAUDE.md and auto-memory) and
@@ -45,6 +46,19 @@ DEADLINE = ("This session has a deadline. The [harness] line shows how many minu
 
 SEE = ("One exception: the Read tool is available for image files only (png, jpg, gif, webp), so you can look at "
        "screenshots and other images. Read refuses any other file; everything else goes through Bash.")
+# Always in the FreeHand setup (stable, so it stays in the cached prefix; whether the model will use jobs is not
+# known when the prompt is built). hooks/jobs.py does the work.
+JOBS = ("Background jobs: start a long-running command with `fhc job start -- CMD` (one CMD argument runs with "
+        "bash -c; the output goes to a log file it names) instead of `CMD &`. The [harness] line then shows "
+        "\"running: N\" and, once, \"ended: NAME exit CODE (TIME)\" when it finishes. To wait for a job or a "
+        "sub-session, run `fhc --wait [seconds]` (default 100, at most 600) instead of a sleep loop: it returns as "
+        "soon as one ends. Commands started any other way are not tracked.")
+# One fixed sentence (no server names, so it is the same in every run on a machine with servers), only when at least
+# one MCP server is configured for the folder (tools/fhc-mcp decides, from the places Claude Code reads), the MCP
+# tools are not loaded (FHC_MCP=1 loads them) and FHC_MCP_PROMPT=1 (opt-in, as JOBS: not A/B tested).
+MCP = ("MCP servers are configured here but their tools are not loaded: run `fhc mcp list` to see the servers, "
+       "`fhc mcp list SERVER` for a server's tools and arguments, and `fhc mcp call SERVER TOOL '{json args}'` to "
+       "call one.")
 TOOL_PARAGRAPH = "Tool: Bash."   # the start of the prompt.md paragraph SEE follows
 
 
@@ -168,6 +182,23 @@ def skills_section(cwd):
             "description, read that SKILL.md with Bash (cat) before starting.\n\n" + "\n".join(lines))
 
 
+def mcp_configured(cwd):
+    """True when tools/fhc-mcp finds at least one MCP server for cwd; False on any error (no sentence)."""
+    if os.environ.get("FHC_MCP") == "1" or os.environ.get("FHC_MCP_PROMPT") != "1":
+        return False
+    try:
+        import importlib.machinery
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "fhc-mcp")
+        loader = importlib.machinery.SourceFileLoader("fhc_mcp", path)
+        spec = importlib.util.spec_from_loader("fhc_mcp", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return any(not s.get("unapproved") for s, _ in mod.servers(cwd).values())
+    except Exception:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("prompt_md", nargs="?")
@@ -202,6 +233,10 @@ def main():
     prompt = prompt.rstrip()
     if a.see:
         prompt = add_see(prompt)
+    # Opt-in (FHC_JOBS=1): one added prompt sentence moved Haiku's pass rate on a bench task (bench6, 2026-12-16:
+    # bigrepo 13/20 -> 4/20), so a paragraph in every run's prompt needs its own A/B first. The commands work either way.
+    if os.environ.get("FHC_JOBS") == "1":
+        prompt += "\n\n" + JOBS
     if a.delegate:
         try:
             timeout = int(os.environ.get("FHC_SUB_TIMEOUT") or 900)
@@ -218,6 +253,8 @@ def main():
         skills = skills_section(cwd)
         if skills:
             prompt += "\n\n" + skills
+    if mcp_configured(cwd):
+        prompt += "\n\n" + MCP
     # Every directory from the filesystem root down to the working directory (so an AGENTS.md above the
     # repository, such as a sandbox's, is kept).
     parts = [p for p in cwd.split(os.sep) if p]

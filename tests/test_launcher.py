@@ -433,9 +433,11 @@ class LauncherTest(unittest.TestCase):
         self.assertIn("PreToolUse", c["settings"]["hooks"])
 
     def test_stock_see_warns_and_changes_nothing(self):
-        p, (plain,), _ = self.fhc("-p", "task", "--model", "sonnet", FHC_STOCK_MODELS="sonnet")
+        cfg = os.path.join(self.tmp, "config")   # an empty config: no Bash deny rules, so no deny_nested hook either
+        p, (plain,), _ = self.fhc("-p", "task", "--model", "sonnet", FHC_STOCK_MODELS="sonnet", CLAUDE_CONFIG_DIR=cfg)
         os.remove(self.log)
-        p2, (c,), _ = self.fhc("-p", "task", "--see", "--model", "sonnet", FHC_STOCK_MODELS="sonnet")
+        p2, (c,), _ = self.fhc("-p", "task", "--see", "--model", "sonnet", FHC_STOCK_MODELS="sonnet",
+                               CLAUDE_CONFIG_DIR=cfg)
         self.assertEqual(p2.returncode, 0, p2.stderr)
         self.assertIn("--see has no effect with stock Claude Code", p2.stderr)
         self.assertNotIn("--see has no effect", p.stderr)
