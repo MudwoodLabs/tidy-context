@@ -8,6 +8,8 @@ uses only the last --settings, a file path or inline JSON), and plays a scripted
   FAKE_BASH=CMD        run CMD with bash -c, as the model's Bash tool would (inherits this process's env); its
                        exit code, stdout and stderr are recorded in the log line, which is written after it
   FAKE_SLEEP=S         sleep S seconds before answering
+  FAKE_PRETOOL_BASH=J  J a JSON list of commands: for each, run the PreToolUse hooks whose matcher is Bash (or *)
+                       with a Bash tool input, and record their exit code, stdout and stderr under "pretool"
   FAKE_JSONL=1         write a session JSONL under $CLAUDE_CONFIG_DIR/projects/ (as Claude Code does)
 With --output-format json it prints a result object like Claude Code's (model aliases resolved to ids).
 """
@@ -61,6 +63,17 @@ rec = {"argv": argv, "stdin": stdin, "handoff_env": os.environ.get("FHC_HANDOFF"
        "base_url": os.environ.get("ANTHROPIC_BASE_URL"), "settings": settings, "cwd": os.getcwd(),
        "env": {k: v for k, v in os.environ.items()
                if k.startswith("FHC_") or k in ("DISABLE_AUTO_COMPACT", "BASH_MAX_OUTPUT_LENGTH")}}
+if os.environ.get("FAKE_PRETOOL_BASH"):   # a JSON list of Bash commands: run the PreToolUse hooks matching Bash
+    rec["pretool"] = []
+    for command in json.loads(os.environ["FAKE_PRETOOL_BASH"]):
+        outs = []
+        for group in settings.get("hooks", {}).get("PreToolUse", []):
+            if group.get("matcher") in ("Bash", "*"):
+                for h in group["hooks"]:
+                    p = subprocess.run(h["command"], shell=True, capture_output=True, text=True,
+                                       input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}))
+                    outs.append({"rc": p.returncode, "stdout": p.stdout, "stderr": p.stderr})
+        rec["pretool"].append(outs)
 if os.environ.get("FAKE_SLEEP"):
     time.sleep(float(os.environ["FAKE_SLEEP"]))
 if os.environ.get("FAKE_BASH"):

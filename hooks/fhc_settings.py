@@ -31,6 +31,11 @@ file Claude Code reads (managed, local, project, user, as --setting-sources allo
 precedence), or allowManagedHooksOnly in managed settings (which blocks hooks from --settings). Another PreToolUse
 hook that returns "allow" does not override it: Claude Code's hook docs give deny > defer > ask > allow.
 
+When any Bash deny rule is in force at launch (--disallowedTools, your --settings, or a settings file Claude Code
+reads), fhc's part also has a PreToolUse hook on Bash, hooks/deny_nested.py, with "onFailure": "block", which applies
+those rules to commands nested in bash/sh -c, eval, env and command lists. The rules go to bash-deny.json next to
+--out. On by default (it only denies, and only where your own rules say so); FHC_DENY_NESTED=0 turns it off.
+
 Usage: fhc_settings.py --here DIR --out FILE --output-max N --sid-file FILE --proxy-meter 0|1 --start-dir DIR
                        --user-settings JSON_LIST [--stock] [--see] [--inherit JSON_LIST]
                        [--delegate --run-dir DIR --upstream URL|-|""]
@@ -109,9 +114,10 @@ def merge_with_fhc(user, fhc):
     return out
 
 
-def fhc_own(here, limit, sid_file, proxy_meter, stock=False, see=False):
+def fhc_own(here, limit, sid_file, proxy_meter, stock=False, see=False, deny_file=None):
     """fhc's own settings. stock (a model in FHC_STOCK_MODELS): no meter hook and no bashOutputMaxChars.
-    see (fhc --see): the PreToolUse hook that limits Read to images."""
+    see (fhc --see): the PreToolUse hook that limits Read to images. deny_file (a JSON list of Bash deny rules):
+    the PreToolUse hook on Bash that applies them to nested commands (hooks/deny_nested.py)."""
     def cmd(rel, *args):
         return " ".join(["python3", json.dumps(here + "/" + rel)] + [json.dumps(a) for a in args])
     hooks = {"SessionStart": [{"hooks": [{"type": "command", "command": cmd("hooks/session_start.py", sid_file),
@@ -129,6 +135,10 @@ def fhc_own(here, limit, sid_file, proxy_meter, stock=False, see=False):
         hooks["PreToolUse"] = [{"matcher": "Read", "hooks": [{"type": "command",
                                                              "command": cmd("hooks/read_images_only.py"),
                                                              "timeout": 10, "onFailure": "block"}]}]
+    if deny_file:
+        hooks.setdefault("PreToolUse", []).append(
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd("hooks/deny_nested.py", deny_file),
+                                           "timeout": 10, "onFailure": "block"}]})
     own = {"statusLine": {"type": "command", "command": cmd("statusline/statusline.py")}, "hooks": hooks}
     if not stock:
         own["bashOutputMaxChars"] = limit
@@ -253,6 +263,20 @@ def bash_restriction(inherit, user, start_dir, config_dir):
     return None
 
 
+def bash_deny_rules(inherit, user, start_dir, config_dir):
+    """Every Bash deny rule in force at launch: --disallowedTools, your --settings and the settings files Claude Code
+    reads (as --setting-sources allows). For hooks/deny_nested.py; a rule added to a file later is not seen."""
+    found = rules(flag_values(inherit, {"--disallowedTools", "--disallowed-tools"}))
+    for d in [user] + [d for _, d in file_settings(inherit, start_dir, config_dir)]:
+        p = d.get("permissions")
+        found += (p.get("deny") or []) if isinstance(p, dict) else []
+    out = []
+    for r in found:
+        if isinstance(r, str) and re.fullmatch(r"\s*Bash(\(.*\))?\s*", r, re.S) and r.strip() not in out:
+            out.append(r.strip())
+    return out
+
+
 def see_refusal(inherit, user, start_dir, config_dir):
     """None if Claude Code will run fhc's hooks, else why not (for --see, whose Read hook must run)."""
     sources = [("your --settings", user)] + file_settings(inherit, start_dir, config_dir)
@@ -306,8 +330,15 @@ def main(argv=None):
             if why:
                 raise SettingsError(f"--see refused: {why}. With hooks off, Read would not be limited to images. "
                                     "Turn hooks on or run without --see.")
+        deny_file = None
+        if os.environ.get("FHC_DENY_NESTED", "1").lower() not in ("0", "false", "no", "off"):
+            bash_deny = bash_deny_rules(json.loads(a.inherit), user, a.start_dir, config_dir)
+            if bash_deny:
+                deny_file = os.path.join(os.path.dirname(os.path.abspath(a.out)), "bash-deny.json")
+                with open(deny_file, "w", encoding="utf-8") as f:
+                    json.dump(bash_deny, f)
         final = merge_with_fhc(user, fhc_own(a.here, a.output_max, a.sid_file, a.proxy_meter == "1", a.stock,
-                                             a.see))
+                                             a.see, deny_file))
         limit = final.get("bashOutputMaxChars")
         if a.stock and limit is None:
             limit = ""                         # stock Claude Code: fhc sets no output limit

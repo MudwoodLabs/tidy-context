@@ -67,6 +67,8 @@
 #                             (default 150000; 0 off). FHC_TRIM_* must be whole numbers, else exit 2.
 #   FHC_SNAPSHOT=1            per-turn undo snapshots (off by default; fhc-undo restore is experimental, see
 #                             docs/undo-and-history.md)
+#   FHC_DENY_NESTED=0         turn off hooks/deny_nested.py, which (on by default, only when a Bash deny rule is in
+#                             force) applies your Bash(...) deny rules to commands in bash/sh -c, eval, env, ; && ||
 #   FHC_OUTPUT_MAX_CHARS=40000  cap on one Bash call's output (FreeHand's tool_output_max_chars default)
 #   FHC_DELEGATE=1            same as --delegate
 #   FHC_SUB_TIMEOUT=900       with --delegate: seconds before fhc-sub stops a sub-session
@@ -248,7 +250,7 @@ SET_ARGS=(--here "$HERE" --out "$SETTINGS" --output-max "$OUTPUT_MAX" --sid-file
           --proxy-meter "$PROXY_METER" --start-dir "$START_DIR" --user-settings "$USER_SETTINGS_JSON")
 if [ "$STOCK" = "1" ]; then SET_ARGS+=(--stock); fi
 if [ "$SEE" = "1" ]; then SET_ARGS+=(--see); fi
-if [ "$DELEGATE" = "1" ] || [ "$SEE" = "1" ]; then SET_ARGS+=(--inherit "$INHERIT_JSON"); fi
+SET_ARGS+=(--inherit "$INHERIT_JSON")   # permission flags: --delegate, --see and the nested-deny hook read them
 if [ "$DELEGATE" = "1" ]; then
   SET_ARGS+=(--delegate --run-dir "$RUN_DIR" --upstream "$UPSTREAM")
 fi

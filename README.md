@@ -226,6 +226,43 @@ the deny (Claude Code's hook docs: deny > defer > ask > allow; also tried live o
 model can read any file with Bash anyway; this only keeps Read to images. No effect with a stock model
 (`FHC_STOCK_MODELS`, which has Read already); a `--delegate` sub-session does not get it.
 
+### Nested commands and deny rules (on when you have Bash deny rules)
+
+Claude Code applies a deny rule such as `Bash(curl:*)` to the command line it is given, but not to a command inside
+`bash -c "..."`, `sh -c '...'` or `eval "..."`. Probe on Claude Code 2.1.310 (`claude --version`), 2026-12-16, model
+haiku, settings `{"permissions": {"allow": ["Bash"], "deny": ["Bash(curl:*)", "Bash(rm -rf:*)"]}}`, one Bash call
+per command, results read from the session transcript (JSONL):
+
+| Command | stock `claude -p` | `fhc -p` without the hook | `fhc -p` with `hooks/deny_nested.py` |
+|---|---|---|---|
+| (a) `curl --version` | denied | denied | denied (by the hook) |
+| (b) `bash -c "curl --version"` | **ran** | **ran** | denied |
+| (c) `sh -c 'curl --version'` | **ran** | **ran** | denied |
+| (d) `eval "curl --version"` | **ran** | **ran** | denied |
+| (e) `python3 -c "import subprocess; subprocess.run(['curl','--version'])"` | ran | ran | ran (not covered) |
+| (f) `echo ok && curl --version` | denied | denied | denied (by the hook) |
+| (g) `env curl --version` | denied | denied | denied (by the hook) |
+| (h) `$(echo curl) --version` | ran | ran | ran (not covered) |
+
+Claude Code's message was "Permission to use Bash with command ... has been denied."; the hook's is "Your deny rule
+Bash(curl:*) matches `curl --version` inside bash -c. ...". The hook runs before Claude Code's own check, so it
+answers (a), (f) and (g) too.
+
+So when any Bash deny rule is in force at launch (`--disallowedTools`, your `--settings`, or a settings file Claude
+Code reads), fhc registers `hooks/deny_nested.py` as a PreToolUse hook on Bash, with `"onFailure": "block"`, for
+stock models too. It applies your Bash rules to: each command of a list or pipeline (`;` `&` `&&` `|` `||`, new
+lines, `( )`, `if`/`then`/... keywords, `NAME=value` prefixes); the string of `-c` for bash, sh, zsh, dash and ksh
+(also `-lc` and the like); the arguments of `eval`; the command after `env` (and the string of `env -S`); each of
+these inside the others, up to 8 levels; a command word by its basename too (`/usr/bin/curl`). Heredoc bodies are
+data and are skipped. It only denies: it never answers "allow" and never changes the command; a nested command it
+cannot split into words (an unbalanced quote, deeper than 8 levels) is denied, any other unsplittable command is
+left to Claude Code. On by default because it acts only where your own deny rules already say no; `FHC_DENY_NESTED=0`
+turns it off. The rules are read once at launch: a rule added to a settings file during the session is not seen.
+
+**A speed bump, not a sandbox.** Not covered: command substitution (`$(...)`, backticks), inline interpreter code
+(`python3 -c`, `node -e`, ...), a script written to a file and then run, wrappers other than `env` (`sudo`, `xargs`,
+`nohup`, `timeout`, ...), variables, aliases and functions. A model that wants to get round a deny rule can.
+
 ### Sub-sessions: `--delegate` (opt-in)
 
 fhc has no Agent tool, so the model cannot hand work to another model. `fhc --delegate` (or `FHC_DELEGATE=1`)
@@ -292,6 +329,7 @@ Settings (environment variables):
 | `FHC_COMPACT=1` | off | keep Claude Code's automatic compaction (FreeHand's default is off). FreeHand setup only: stock models keep compaction anyway |
 | `FHC_MCP=1` | off | load your MCP servers' tools. Off by default (fhc passes `--strict-mcp-config`, plus `--no-chrome --disallowedTools "mcp__*"`, since some servers survive `--strict-mcp-config` (Chrome, the VS Code panel's, plugin servers). With `--mcp-config` only Chrome's tools are denied; `--chrome` keeps Chrome): FreeHand has none, and Claude Code's `--tools` does not remove them; on one machine they were 181 tools, about 70K tokens on every request (Claude Code's `/context`). Servers named with `--mcp-config` load either way |
 | `FHC_MCP_PROMPT=1` | off | add the prompt sentence about `fhc mcp` (only when an MCP server is configured for the folder) |
+| `FHC_DENY_NESTED=0` | on | turn off `hooks/deny_nested.py`, which applies your `Bash(...)` deny rules to commands nested in `bash -c`, `sh -c`, `eval`, `env` and command lists (registered only when a Bash deny rule is in force; see "Nested commands and deny rules") |
 | `FHC_TRANSCRIPT=1` | off | same as `--transcript`: run the proxy with the editable transcript |
 | `FHC_SEE=1` | off | same as `--see`: the Read tool, limited to images |
 | `FHC_NO_PROXY=1` | off | never start the proxy, even for `--transcript` or `FHC_USAGE_LOG` (no proxy is already the default) |
@@ -469,6 +507,9 @@ Early and small. The harness and raw runs are not published yet, so treat these 
   start (about 2,000 characters in a test run) and the path of a file with all of it; FreeHand keeps 40,000
   characters, head and tail. An earlier version rewrote commands to cut the middle, but Claude Code's permission
   check then refused every command that was not pre-allowed.
+- Deny rules such as `Bash(curl:*)` are not a sandbox: Claude Code 2.1.310 ran `bash -c "curl ..."`, `eval` and
+  `$(...)` forms past them; `hooks/deny_nested.py` covers some of those forms, not all (see "Nested commands and deny
+  rules").
 - Given up in the FreeHand setup, compared with stock Claude Code: the default prompt's guidance, the dedicated Read/Edit/Grep/Write
   tools, subagents, web tools and MCP tools.
 
@@ -477,4 +518,4 @@ Early and small. The harness and raw runs are not published yet, so treat these 
 FreeHand: [github.com/microsoft/FreeHand](https://github.com/microsoft/FreeHand); paper:
 [arXiv 2612.02442](https://arxiv.org/abs/2612.02442). `prompt.md` is adapted from FreeHand's `src/freehand/prompt.md` (commit `67dfee3`), and the meter's price table from
 its `src/freehand/runtime/agent.py`. FreeHand is MIT-licensed, Copyright (c) Microsoft Corporation; its licence is
-in `LICENSE-freehand`. Several features (the skills list, `--deadline`, the shared sub-session budget, background-job notices and `fhc --wait`, `fhc mcp`) follow ideas from claude-freehand ([github.com/vladsh18/claude-freehand](https://github.com/vladsh18/claude-freehand)) and were written here; `servers()` in `tools/fhc-mcp` follows the server-approval rules of its `share/mcp.py` (lines 117-131, commit `b3bd99c`), itself adapted from FreeHand. claude-freehand is MIT-licensed, Copyright (c) 2026 Vlad Shumlin; its licence is in `LICENSE-claude-freehand`. The rest is MIT, Copyright (c) 2026 Mudwood Labs (`LICENSE`).
+in `LICENSE-freehand`. Several features (the skills list, `--deadline`, the shared sub-session budget, background-job notices and `fhc --wait`, `fhc mcp`) follow ideas from claude-freehand ([github.com/vladsh18/claude-freehand](https://github.com/vladsh18/claude-freehand)) and were written here; `servers()` in `tools/fhc-mcp` follows the server-approval rules of its `share/mcp.py` (lines 117-131, commit `b3bd99c`), itself adapted from FreeHand; in `hooks/deny_nested.py`, `matches()`, `split()` and `check_words()` follow its `share/deny.py` (lines 64-76, 99-123 and 157-185). claude-freehand is MIT-licensed, Copyright (c) 2026 Vlad Shumlin; its licence is in `LICENSE-claude-freehand`. The rest is MIT, Copyright (c) 2026 Mudwood Labs (`LICENSE`).
