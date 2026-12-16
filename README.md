@@ -312,6 +312,36 @@ allows images only, for a planned `fhc --see`; it is not used by `fhc` yet. Deta
 
 The benchmark harness and raw results are not part of this release. Numbers will be published with their raw data.
 
+### Early data: Claude Fable, fhc vs stock Claude Code (code review)
+
+Early and small. The harness and raw runs are not published yet, so treat these as preliminary.
+
+- **Task:** a model reviews a commit in a private Python codebase that has known defects planted in it. There are
+  three rounds: 5, 4 and 5 planted defects. Two rounds also have a control commit that changes no behaviour.
+  Each cell gets 3 fhc runs and 3 stock runs, one model per run, set with `--model`. The fhc arm runs with Bash
+  only, and the stock arm with Bash, Read, Grep and Glob. No run was routed to stock: Fable is not in
+  `FHC_STOCK_MODELS` (it was set empty for the 5.2 runs), and every fhc run logged fhc's harness meter.
+- **Grading:** a defect counts as caught only if the review names the file or function and the actual fault.
+  Claims of bugs that aren't there are counted separately.
+
+| | fhc | stock |
+|---|---|---|
+| Fable 5.1: planted defects caught | 42/42 | 42/42 |
+| Fable 5.1: false findings on clean control commits | 0 (6 runs) | 0 (6 runs) |
+| Fable 5.1: false findings in planted rounds | 0 | 1 |
+| Fable 5.1: cost, 15 runs per arm | $18.29 ($1.22/run) | $27.67 ($1.84/run) |
+| Fable 5.2: cost, 13 matched runs per arm | $19.43 ($1.49/run) | $27.40 ($2.11/run) |
+
+- **Fable 5.1 grades:** these come from an independent, partly blind re-grade of all 30 reviews, done in stock
+  Claude Code so the tool under test didn't grade itself.
+- **Fable 5.2 accuracy:** not included here yet. The 5.2 row compares cost only. Two of its 15 stock runs hit the
+  30-minute timeout, so those cells are left out of both arms. The 28 5.2 runs that recorded a cost spent $49.52;
+  the two that timed out recorded none.
+- **Costs:** these are Claude Code's own `total_cost_usd`, which is an API-equivalent list price.
+- **What this shows:** on this task both setups found every planted defect, so it can't tell them apart on
+  quality. The fhc arm cost less in every round on both models. With 3 runs per cell this is a small sample, and
+  a harder task is needed to compare quality.
+
 ## Limits and cautions
 
 - **Terms of use:** with `--transcript` the proxy rewrites conversation messages in requests Claude Code sends
