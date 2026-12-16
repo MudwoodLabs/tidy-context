@@ -343,6 +343,15 @@ def deadline_text(deadline, now):
     return f"deadline passed {ago} min ago" if ago else "deadline passed just now"
 
 
+def jobs_meter_text():
+    """hooks/jobs.py meter_text() for $FHC_RUN_DIR (" | ended: ... | running: N"), or "" on any error."""
+    try:
+        from jobs import meter_text
+        return meter_text()
+    except Exception:
+        return ""
+
+
 def env_budget_left():
     """(budget, left) of the family budget (hooks/budget.py budget_left()) or None: unset, or any error."""
     try:
@@ -352,12 +361,14 @@ def env_budget_left():
         return None
 
 
-def format_meter(turn, ctx, total_in, cached, out, cost, minutes, subs=None, deadline=None, now=None, budget=None):
+def format_meter(turn, ctx, total_in, cached, out, cost, minutes, subs=None, deadline=None, now=None, budget=None,
+                 jobs=""):
     """The [harness] meter line, shared with hooks/meter.py. cost None = a model with no price: no cost shown.
     subs = (count, cost or None) of fhc-sub sessions (sub_totals()); shown when count > 0, with the total of this
     conversation and its sub-sessions when both costs are known. deadline = epoch seconds (env_deadline()) or None;
     when set, deadline_text() for `now` (default: the current time) is appended. budget = (budget, left) of the
-    family budget (env_budget_left()) or None; when set, " | budget $X, $R left" is appended last."""
+    family budget (env_budget_left()) or None; when set, " | budget $X, $R left" is appended. jobs = the text of
+    hooks/jobs.py meter_text() (" | ended: ... | running: N", or ""), appended last."""
     c = f" | ${cost:.2f} API-equivalent" if cost is not None else ""
     if subs and subs[0]:
         n, sc = subs
@@ -368,7 +379,7 @@ def format_meter(turn, ctx, total_in, cached, out, cost, minutes, subs=None, dea
     if deadline is not None:
         d = " | " + deadline_text(deadline, time.time() if now is None else now)
     return (f"[harness] turn {turn} | context {ctx:,} tokens | total in {total_in:,} "
-            f"(cached {cached:,}) out {out:,}{c} | {minutes:.1f} min elapsed{d}{budget_text(budget)}")
+            f"(cached {cached:,}) out {out:,}{c} | {minutes:.1f} min elapsed{d}{budget_text(budget)}{jobs}")
 
 
 def budget_text(budget):
@@ -647,7 +658,7 @@ def meter_line():
     now = time.time()
     return format_meter(S["turn"], S["last_ctx"], S["in"], S["cached"], S["out"],
                         S["cost"] if S["cost_known"] else None, (now - S["t0"]) / 60, sub_totals(),
-                        deadline=env_deadline(), now=now, budget=env_budget_left()) + nudge
+                        deadline=env_deadline(), now=now, budget=env_budget_left(), jobs=jobs_meter_text()) + nudge
 
 
 def add_meter(msgs, note):

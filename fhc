@@ -31,6 +31,13 @@
 #                         With a budget (--max-budget-usd X or FHC_BUDGET_USD=X) the parent and its sub-sessions
 #                         share it: fhc-sub refuses when nothing is left and passes a sub only what is left.
 #
+# Background jobs (hooks/jobs.py; the prompt tells the model about them with FHC_JOBS=1):
+#   fhc job start [--name N] [--log FILE] -- CMD...   start CMD in the background (one argument: bash -c), output to
+#                         a log in the run directory; the meter says "| running: N" and, once, "| ended: N exit C (T)"
+#   fhc job list          the jobs of this run and their state
+#   fhc --wait [SECONDS]  return when a tracked job or fhc-sub sub-session ends or SECONDS pass (default 100, at most
+#                         600); exit 0 either way, 2 outside an fhc session. `cmd &` jobs are not tracked.
+#
 # Only the newest model of each family runs: an older claude-* id given with --model (claude-fable-5-1) is swapped
 # for the newest (claude-fable-5-2) with a one-line note on stderr (hooks/newest_models.py, via hooks/fhc_args.py).
 #
@@ -80,6 +87,11 @@
 {
 set -euo pipefail
 HERE="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+# Background jobs (hooks/jobs.py), for the model inside an fhc session: `fhc job start -- CMD`, `fhc job list`,
+# `fhc --wait [SECONDS]`. Only as the first argument; nothing else runs, no run directory is made.
+case "${1:-}" in
+  job|--wait) exec python3 "$HERE/hooks/jobs.py" "$@" ;;
+esac
 START_DIR="$(pwd)"
 
 STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/fhc"
@@ -287,6 +299,8 @@ if [ "$STOCK" = "1" ]; then
   unset FHC_OWN_ENV
 else
   OWN_ENV="${FHC_OWN_ENV:-}"
+  # `fhc job start` and `fhc --wait` (hooks/jobs.py; the prompt names them) must find this fhc.
+  export PATH="$HERE:$PATH"
   # Long Bash output: Claude Code's own limit (the full output is saved to a file; the model gets its path and a
   # preview), set to FreeHand's tool_output_max_chars default (or your settings' bashOutputMaxChars). Commands are
   # not rewritten, so Claude Code's permission checks see them exactly as the model wrote them.

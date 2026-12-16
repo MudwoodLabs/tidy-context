@@ -53,6 +53,10 @@ fhc --deadline 17:30 -p "task"       # the meter shows the time left until 17:30
 fhc --max-minutes 45 -p "task"       # the same, 45 minutes from now
 fhc --see -p "check shot.png"        # the Read tool too, for images only
 fhc --delegate --max-budget-usd 2 -p "task"   # $2 shared by this session and its fhc-sub sub-sessions
+# inside a session (the model runs these from Bash):
+fhc job start -- 'make test'         # a tracked background job, output to a log in the run directory
+fhc job list                         # this run's jobs and their state
+fhc --wait 100                       # return when a tracked job or sub-session ends, or after 100 s
 ```
 
 **Only the newest model of each family runs.** An older `claude-*` id is swapped for the newest one of its family,
@@ -145,6 +149,23 @@ exports the deadline as `FHC_DEADLINE` (epoch seconds), the [harness] meter (hoo
 has a deadline. Sub-sessions (`fhc-sub`) and fhc runs started inside the session inherit `FHC_DEADLINE`; if such a
 run is given its own deadline, the earlier one wins. It has no effect for models in `FHC_STOCK_MODELS` (stock
 Claude Code has no meter); fhc says so on stderr when you pass the flag there.
+
+### Background jobs: `fhc job start`, `fhc --wait`
+
+The model used to start long commands with `cmd > log 2>&1 &` and poll them with sleep loops. With `FHC_JOBS=1`, in
+the FreeHand setup the prompt has one paragraph (always the same, so it stays in the cached prefix) telling it to
+start them with
+`fhc job start [--name N] [--log FILE] -- CMD...` instead (one CMD argument runs with `bash -c`) and to wait with
+`fhc --wait [SECONDS]` (default 100, capped at 600; past Claude Code's 2-minute default Bash timeout the model has to
+raise the Bash call's timeout). The [harness] meter (hook or proxy) then appends `| running: N` while jobs run and,
+once per job, `| ended: job 1 \`make test\` exit 2 (1m 05s)` on the first line after it ends; fhc-sub
+sub-sessions show the same way (`| ended: sub haiku exit 0 (42s)`). `fhc --wait` returns as soon as one ends (or one
+that ended has not been reported yet), printing its exit code and log, or after the time passes, or at once when
+nothing tracked is running; exit 0 in each case. Outside an fhc session (no `FHC_RUN_DIR`) both commands exit 2.
+The paragraph is opt-in because one added prompt sentence changed Haiku's pass rate on a bench task (13/20 to 4/20 on bigrepo, 2026-12-16); it has not been A/B tested. The commands work without it. Only jobs started through `fhc job start` and fhc-sub sub-sessions are tracked: fhc cannot see `cmd &` jobs in
+Claude Code's shell. Files: `jobs.jsonl` (start and end rows), `job-N.log` and `jobs-told` in the run directory;
+code in `hooks/jobs.py`. fhc puts its own directory first on the session's PATH so `fhc` resolves to itself.
+With no jobs and no sub-sessions the meter line is unchanged.
 
 ### Handoff (headless only)
 

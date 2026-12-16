@@ -178,6 +178,7 @@ class MeterBudgetTest(Ledger):
         env = {"CLAUDE_CONFIG_DIR": os.path.join(self.tmp, "claude-config"), "FHC_RUN_DIR": self.run_dir}
         clean = {k: v for k, v in os.environ.items() if not k.startswith("FHC_")}
         with mock.patch.dict(os.environ, {**clean, **env}, clear=True):
+            meter.meter(path, now=0)   # the first line also says the ledger's sub-sessions ended (hooks/jobs.py)
             unset = meter.meter(path, now=0)
             with mock.patch.dict(os.environ, {"FHC_BUDGET_USD": "2", "FHC_BUDGET_DIR": self.run_dir}):
                 line = meter.meter(path, now=0)

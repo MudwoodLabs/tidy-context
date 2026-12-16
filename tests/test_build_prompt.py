@@ -246,7 +246,7 @@ class SeeTest(unittest.TestCase):
                 self.assertEqual(seen.replace("\n\n" + SEE, "", 1), plain)   # the only difference
                 tool_par = next(par for par in source.split("\n\n") if par.startswith("Tool: Bash."))
                 self.assertIn(tool_par + "\n\n" + SEE + "\n\n", seen)       # right after the Tool paragraph
-        # Without --see the prompt is prompt.md with its slots filled: nothing else was added.
+        # Without --see (and without FHC_JOBS=1) the prompt is prompt.md with its slots filled: nothing else was added.
         expected = source.replace("{transcript_section}\n\n", "").replace("{meter_when}", "After each tool call")
         self.assertEqual(self.build(md), expected.rstrip() + "\n")
 

@@ -4,7 +4,8 @@
 prompt.md has two slots. {transcript_section} becomes prompt-transcript.md (same folder) with the transcript path
 filled in when the proxy's editable transcript is on, and is dropped otherwise. {meter_when} says when the
 [harness] line comes: after each turn with the proxy, after each tool call with the hook meter (hooks/meter.py).
-With --delegate the sub-session paragraph (prompt-delegate.md, with fhc-sub's time limit from FHC_SUB_TIMEOUT)
+JOBS (background jobs: `fhc job start`, `fhc --wait`; hooks/jobs.py) follows prompt.md (and SEE) when FHC_JOBS=1,
+the same in every such run so it stays in the cached prefix. With --delegate the sub-session paragraph (prompt-delegate.md, with fhc-sub's time limit from FHC_SUB_TIMEOUT)
 follows prompt.md. A handoff paragraph (headless runs) and then the skills list (skills_section; FHC_SKILLS=0
 leaves it out; Claude Code lists skills only through its Skill tool, which --tools Bash does not load) come before
 the project instructions; the --done paragraph, which changes from run to run, and then the deadline sentence
@@ -45,6 +46,13 @@ DEADLINE = ("This session has a deadline. The [harness] line shows how many minu
 
 SEE = ("One exception: the Read tool is available for image files only (png, jpg, gif, webp), so you can look at "
        "screenshots and other images. Read refuses any other file; everything else goes through Bash.")
+# Always in the FreeHand setup (stable, so it stays in the cached prefix; whether the model will use jobs is not
+# known when the prompt is built). hooks/jobs.py does the work.
+JOBS = ("Background jobs: start a long-running command with `fhc job start -- CMD` (one CMD argument runs with "
+        "bash -c; the output goes to a log file it names) instead of `CMD &`. The [harness] line then shows "
+        "\"running: N\" and, once, \"ended: NAME exit CODE (TIME)\" when it finishes. To wait for a job or a "
+        "sub-session, run `fhc --wait [seconds]` (default 100, at most 600) instead of a sleep loop: it returns as "
+        "soon as one ends. Commands started any other way are not tracked.")
 TOOL_PARAGRAPH = "Tool: Bash."   # the start of the prompt.md paragraph SEE follows
 
 
@@ -202,6 +210,10 @@ def main():
     prompt = prompt.rstrip()
     if a.see:
         prompt = add_see(prompt)
+    # Opt-in (FHC_JOBS=1): one added prompt sentence moved Haiku's pass rate on a bench task (bench6, 2026-12-16:
+    # bigrepo 13/20 -> 4/20), so a paragraph in every run's prompt needs its own A/B first. The commands work either way.
+    if os.environ.get("FHC_JOBS") == "1":
+        prompt += "\n\n" + JOBS
     if a.delegate:
         try:
             timeout = int(os.environ.get("FHC_SUB_TIMEOUT") or 900)

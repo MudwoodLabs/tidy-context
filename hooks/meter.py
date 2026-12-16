@@ -14,7 +14,10 @@ elapsed time since the session file's first timestamp. With fhc --delegate, the 
 recorded for this session in $FHC_RUN_DIR/sub-usage.jsonl are added: "| subs N $S, total $T". With a deadline
 (FHC_DEADLINE, from fhc --deadline / --max-minutes) the time left is appended: "| 12 min left" or "| deadline passed
 3 min ago" (harness_proxy.deadline_text, shared with the proxy's meter). With a family budget (FHC_BUDGET_USD,
-hooks/budget.py) "| budget $X, $R left" comes last: R = X minus this run's sessions and all its sub-sessions. The hook waits (up to 2 s) for the
+hooks/budget.py) "| budget $X, $R left" follows: R = X minus this run's sessions and all its sub-sessions. Last, from
+hooks/jobs.py: "| ended: NAME exit CODE (DURATION)" once for each job started with `fhc job start` or fhc-sub
+sub-session that ended since the last line, and "| running: N" while such jobs run (nothing when there are none).
+The hook waits (up to 2 s) for the
 response that called the tool to reach the file, so it is counted. Any error: no output, exit 0, so the tool call never fails.
 """
 import json
@@ -66,6 +69,7 @@ def responses(path):
 
 def meter(path, now=None, run_dir=None, session=None):
     from harness_proxy import env_budget_left, env_deadline, format_meter, sub_totals, usage_cost
+    from jobs import meter_text
     resp, t0 = responses(path)
     if not resp:
         return None
@@ -86,7 +90,7 @@ def meter(path, now=None, run_dir=None, session=None):
     now = time.time() if now is None else now
     minutes = max(0.0, (now - t0) / 60) if t0 else 0.0
     return format_meter(len(resp), ctx, total_in, cached, out, cost, minutes, sub_totals(run_dir, session),
-                        deadline=env_deadline(), now=now, budget=env_budget_left())
+                        deadline=env_deadline(), now=now, budget=env_budget_left(), jobs=meter_text(run_dir))
 
 
 def wait_for(path, needle, timeout=2.0, step=0.05, tail=262144):
