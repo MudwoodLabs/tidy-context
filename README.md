@@ -67,17 +67,23 @@ with one line on stderr: `--model claude-fable-5-1` runs `claude-fable-5-2`, `--
 `claude-sonnet-5-5` (a `[1m]` suffix is kept). The newest ids are listed in `hooks/newest_models.py` (from
 Anthropic's models overview, read 2026-12-15). Aliases (`fable`, `opus`, `sonnet`, `haiku`) pass through unchanged:
 on the Anthropic API Claude Code already resolves them to the newest model. Bedrock ids (`anthropic.claude-…`) are
-not rewritten, and as with stock routing only an explicit `--model` is seen, not
-`--fallback-model`, a model from settings, `ANTHROPIC_MODEL` or `/model`. `fhc-sub --model` swaps the same way.
+not rewritten, and only an explicit `--model` is swapped, not `--fallback-model`, a model from settings,
+`ANTHROPIC_MODEL` or `/model`. `fhc-sub --model` swaps the same way.
 
-**Sonnet runs stock Claude Code by default.** With `--model sonnet` (or a `claude-sonnet-*` id) fhc runs Claude
-Code with its own system prompt and tools instead of the FreeHand setup, and says so in one line on stderr. It keeps
+**Sonnet runs stock Claude Code by default.** With `--model sonnet` (also `sonnet[1m]`, a `claude-sonnet-*` id
+with or without a `[1m]` suffix, or `opusplan`, which runs Sonnet outside plan mode) fhc runs Claude Code with its own system prompt and tools instead of the FreeHand setup, and says so in one line on stderr. It keeps
 your `--settings`, the status line, the session-id hook, undo snapshots (with `FHC_SNAPSHOT=1`), the MCP stripping,
 `--done` and the headless handoff (their paragraphs go in with `--append-system-prompt`); `--transcript`,
 `--delegate` and `--see` are ignored with a note. The list is `FHC_STOCK_MODELS` (default `"sonnet"`); set
-`FHC_STOCK_MODELS=` (empty) to run every model in the FreeHand setup. Haiku, Opus and a run without `--model` use
-the FreeHand setup. Only an explicit `--model` counts: a model chosen in settings, by `ANTHROPIC_MODEL` or with
-`/model` is not checked. Why: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet
+`FHC_STOCK_MODELS=` (empty) to run every model in the FreeHand setup. Haiku and Opus use the FreeHand setup.
+Without `--model`, fhc looks for the model Claude Code would start with, in Claude Code's order: `ANTHROPIC_MODEL`,
+then the `"model"` key of managed settings, your last `--settings`, `.claude/settings.local.json` and
+`.claude/settings.json` in the start folder, then `~/.claude/settings.json` (or under `$CLAUDE_CONFIG_DIR`), as
+`--setting-sources` allows. When it finds one it prints one line on stderr naming the model, where it came from and
+the outcome (`running stock Claude Code` or `keeping the FreeHand setup`); with no model anywhere it uses the
+FreeHand setup and prints nothing. Not seen: `/model` during a session, and an `ANTHROPIC_MODEL` set in a settings
+file's `"env"` block. Each run's folder under `~/.cache/fhc/runs/` has a `setup` file with one line, `stock MODEL` or
+`freehand MODEL` (`freehand` alone when no model was found), so you can check afterwards which setup a run used. Why: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet
 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand, and says a smaller model's first-party
 harness "may serve you better". That is one benchmark, and Haiku was not tested there; other baselines are in the
 [FreeHand paper](https://arxiv.org/abs/2612.02442). On an internal benchmark Sonnet also passed more often under
@@ -325,7 +331,7 @@ Settings (environment variables):
 
 | variable | default | effect |
 |---|---|---|
-| `FHC_STOCK_MODELS` | `sonnet` | models (spaces or commas) that run stock Claude Code instead of the FreeHand setup: no `--system-prompt`, no `--tools Bash`, no meter hook, no fhc Bash output cap (`BASH_MAX_OUTPUT_LENGTH`, `bashOutputMaxChars`), no `DISABLE_AUTO_COMPACT`. An alias (`haiku`, `sonnet`, `opus`) also matches `claude-*` ids of that family; a full `claude-*` id matches only itself; case is ignored. Read from an explicit `--model` only (the last one). Empty (`FHC_STOCK_MODELS=`) turns it off. Reason: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand (one benchmark; Haiku untested there); an internal benchmark showed no significant difference for Haiku, which costs less under fhc |
+| `FHC_STOCK_MODELS` | `sonnet` | models (spaces or commas) that run stock Claude Code instead of the FreeHand setup: no `--system-prompt`, no `--tools Bash`, no meter hook, no fhc Bash output cap (`BASH_MAX_OUTPUT_LENGTH`, `bashOutputMaxChars`), no `DISABLE_AUTO_COMPACT`. An alias (`haiku`, `sonnet`, `opus`) also matches `claude-*` ids of that family; a full `claude-*` id matches only itself; case is ignored; one trailing `[...]` suffix (`[1m]`) is ignored; `opusplan` counts as `sonnet`. Read from the last `--model`; without one, from `ANTHROPIC_MODEL` or a settings `"model"` (said on stderr). The decision is in the run's `setup` file. Empty (`FHC_STOCK_MODELS=`) turns it off. Reason: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand (one benchmark; Haiku untested there); an internal benchmark showed no significant difference for Haiku, which costs less under fhc |
 | `FHC_COMPACT=1` | off | keep Claude Code's automatic compaction (FreeHand's default is off). FreeHand setup only: stock models keep compaction anyway |
 | `FHC_MCP=1` | off | load your MCP servers' tools. Off by default (fhc passes `--strict-mcp-config`, plus `--no-chrome --disallowedTools "mcp__*"`, since some servers survive `--strict-mcp-config` (Chrome, the VS Code panel's, plugin servers). With `--mcp-config` only Chrome's tools are denied; `--chrome` keeps Chrome): FreeHand has none, and Claude Code's `--tools` does not remove them; on one machine they were 181 tools, about 70K tokens on every request (Claude Code's `/context`). Servers named with `--mcp-config` load either way |
 | `FHC_MCP_PROMPT=1` | off | add the prompt sentence about `fhc mcp` (only when an MCP server is configured for the folder) |
@@ -349,7 +355,7 @@ Settings (environment variables):
 |---|---|---|
 | launcher | `fhc` | builds the prompt and settings, runs `claude --system-prompt … --tools Bash --settings …` (stock models: `claude --append-system-prompt … --settings …`), then the finish check and handoff loop |
 | newest models | `hooks/newest_models.py` | the newest model id of each family; an older `--model` id is swapped for it (fhc and fhc-sub) |
-| stock models | `hooks/stock_models.py` | decides from an explicit `--model` whether this run uses stock Claude Code (`FHC_STOCK_MODELS`) |
+| stock models | `hooks/stock_models.py` | decides from the model Claude Code would run (`--model`, else `ANTHROPIC_MODEL` or settings) whether this run uses stock Claude Code (`FHC_STOCK_MODELS`) |
 | arguments | `hooks/fhc_args.py` | takes fhc's flags and your `--settings` out; finds the prompt words and session flags to drop for a follow-up run |
 | settings | `hooks/fhc_settings.py` | merges your `--settings` with fhc's into one file; with `--delegate` the Bash check and the delegate file |
 | prompt | `prompt.md`, `prompt-transcript.md`, `hooks/build_prompt.py` | FreeHand's prompt (MIT); the transcript paragraph only with `--transcript`; handoff and finish-check paragraphs; the skills list; the project's instructions |
