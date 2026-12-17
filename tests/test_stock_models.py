@@ -397,7 +397,7 @@ class StockLauncherTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assert_stock_setup(calls[-1])
         (line,) = self.resolved_lines(p)
-        self.assertIn("sonnet[1m] (from %s)" % os.path.join(self.work, ".claude", "settings.json"), line)
+        self.assertIn("sonnet[1m] (from %s)" % os.path.join(os.path.realpath(self.work), ".claude", "settings.json"), line)
 
     def test_no_model_nothing_set_prints_nothing(self):
         p, calls, run = self.fhc("-p", "task")
