@@ -75,8 +75,10 @@
 #   FHC_BUDGET_USD=X          a spend budget shared with fhc-sub sub-sessions (with --max-budget-usd, the smaller);
 #                             the meter shows "budget $X, $R left" (hooks/budget.py)
 #   FHC_DELEGATE_ANYWAY=1     with --delegate: start even though the session's Bash is restricted
-#   FHC_STOCK_MODELS="sonnet" models (spaces or commas) that run stock Claude Code instead: an explicit
-#                             --model (the last one) matching an entry (hooks/stock_models.py) drops --system-prompt,
+#   FHC_STOCK_MODELS="sonnet" models (spaces or commas) that run stock Claude Code instead: the model Claude Code
+#                             would run (the last --model; with none, ANTHROPIC_MODEL, then a settings "model", and a
+#                             stderr line says which and from where), matching an entry after a [1m]-style suffix is
+#                             taken off, with opusplan counted as sonnet (hooks/stock_models.py), drops --system-prompt,
 #                             --tools Bash, the meter hook, fhc's output cap and DISABLE_AUTO_COMPACT; --settings, the
 #                             session-id hook, MCP stripping, --done and handoff stay (their paragraphs go in with
 #                             --append-system-prompt); --transcript and --delegate are ignored. Empty = off. Why:
@@ -84,7 +86,8 @@
 #                             41.6% on Terminal-Bench 4 in Claude Code vs 34.9% in FreeHand: one benchmark; Haiku
 #                             was not tested. An internal benchmark showed no significant difference for Haiku,
 #                             which costs less under fhc, so Haiku stays on fhc.
-# Per-run files (session ids, check and handoff logs, transcript.json, proxy.log) are in ~/.cache/fhc/runs/.
+# Per-run files (session ids, check and handoff logs, transcript.json, proxy.log) are in ~/.cache/fhc/runs/; the
+# run's "setup" file there holds one line, "stock MODEL" or "freehand MODEL" ("freehand" alone when no model was found).
 
 # The whole script is one { ... } block, so bash reads all of it before running any of it. Bash otherwise reads a
 # script as it goes, so rewriting this file in place during a run (an editor or cp over the clone; git pull
@@ -156,9 +159,11 @@ if [ -n "$DEADLINE" ]; then export FHC_DEADLINE="$DEADLINE"; fi
 # shows it. Unset: nothing exported.
 if [ -n "$BUDGET" ]; then export FHC_BUDGET_USD="$BUDGET" FHC_BUDGET_DIR="$RUN_DIR"; fi
 
-# Stock setup: a --model named in FHC_STOCK_MODELS (default "sonnet"; empty = off) runs stock Claude Code
-# (hooks/stock_models.py). Decided only from an explicit --model passed to claude (the last one counts).
-STOCK_MODEL="$(python3 "$HERE/hooks/stock_models.py" "$@")" || exit 2
+# Stock setup: a model named in FHC_STOCK_MODELS (default "sonnet"; empty = off) runs stock Claude Code
+# (hooks/stock_models.py). Decided from the model Claude Code would run: the last --model passed to claude; with
+# none, ANTHROPIC_MODEL, then the "model" key of the settings it reads (stock_models.py then says on stderr which
+# model and where from). stock_models.py also writes the decision to $RUN_DIR/setup ("stock MODEL" / "freehand MODEL").
+STOCK_MODEL="$(python3 "$HERE/hooks/stock_models.py" --setup-file "$RUN_DIR/setup" "$@")" || exit 2
 STOCK=0
 if [ -n "$STOCK_MODEL" ]; then
   STOCK=1

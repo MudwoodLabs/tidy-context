@@ -191,13 +191,16 @@ def flag_values(args, names):
     return out
 
 
-def file_settings(inherit, start_dir, config_dir):
+MANAGED = ["/etc/claude-code/managed-settings.json", "/Library/Application Support/ClaudeCode/managed-settings.json"]
+
+
+def file_settings(inherit, start_dir, config_dir, managed=None):
     """Settings files Claude Code would read besides --settings, highest precedence first: managed, local,
-    project, user (as --setting-sources allows)."""
+    project, user (as --setting-sources allows). managed: the managed settings paths (default MANAGED; tests pass
+    their own)."""
     src = flag_values(inherit, {"--setting-sources"})
     sources = set(re.split(r"[,\s]+", src[-1].strip())) if src else {"user", "project", "local"}
-    paths = ["/etc/claude-code/managed-settings.json",
-             "/Library/Application Support/ClaudeCode/managed-settings.json"]
+    paths = list(MANAGED if managed is None else managed)
     if "--restricted" not in inherit:
         if "local" in sources:
             paths.append(os.path.join(start_dir, ".claude", "settings.local.json"))

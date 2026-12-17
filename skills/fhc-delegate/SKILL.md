@@ -23,7 +23,7 @@ Do not gate on task length. Short tasks lose little, long ones gain more (reason
 ## Keep in the delegating session
 
 - Anything needing a decision from the user, a skill, MCP, the browser, web lookups, or a cross-project read.
-- High-risk-path work and dedicated security-review runs.
+- High-risk-path work, security-review panels (`review:security-panel`) and Mythos runs. A single Opus review, re-review or change verdict is not in this list: see "Opus reviews and checks".
 - Merging, deploys, PRs, memory writes and the final report.
 
 ("The thread" below means the session that delegates and reports to the user.)
@@ -43,7 +43,7 @@ Modes: `random`, `fhc` (always delegate), `stock` (never delegate). Anything els
 
 End the reply for every task that went through "Choose the arm" with one marker line, as plain text on its own line, so it shows in the desktop app, the terminal and the VS Code panel alike:
 
-- Delegated: `Ran on: fhc (mode random) · sonnet-5-5 · $0.30 · 54 s` (model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price).
+- Delegated: `Ran on: fhc (mode random) · setup stock · sonnet · $0.30 · 54 s` (setup = what fhc really ran: `freehand`, or `stock` when fhc sent the model to stock Claude Code, read from fhc's stderr line `running stock Claude Code` or the run's `setup` file; model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price). A Sonnet run is `setup stock` by default, so never write it as if it ran the FreeHand setup.
 - Done in the thread: `Ran on: stock (mode random) · <thread model> · why: coin flip` (thread model = the model your session reports; write `model unknown` if you did not read it; add the cost only if you measured it).
 - Mode says never delegate: `Ran on: stock (mode stock) · <thread model> · why: delegation off`.
 - Skipped because the task failed a check above: `Ran on: stock (not delegable) · <thread model> · why: <short reason>`, a few words naming the check it failed, in the project's own terms where it has them: `high-risk path`, `needs MCP`, `needs a skill`, `needs the browser`, `needs a decision from the user`, `not checkable by running something`.
@@ -69,10 +69,18 @@ Sessions on a machine with fhc installed have this skill; a hosted session elsew
    - Do not write the expected value or the assertion into the brief. Ask the worker to derive the expected value from the code's own accounting first, and to report `PREMISE: holds` or `PREMISE: fails` with the lines that show it, before writing any test.
    - If the premise fails, the finish line is that report, not a test.
    Why: on 2026-12-10 a brief told fhc which value to assert; the test failed on main and looked like a bug, but the expected value was wrong (the app never counted that player as on the field). fhc did what it was asked; the error came from the brief.
-3. `fhc -p "$(cat prompt)" --model <model> --permission-mode acceptEdits --allowedTools "Bash" --output-format json`, in the background, with a Monitor on the result file. Use the cheapest model that fits (Sonnet 5.5 for mechanical fixes; Opus 5.5 only where judgement decides the result). `fhc --model sonnet` now runs stock Claude Code by default, not the FreeHand setup (haiku and opus keep it), unless `FHC_STOCK_MODELS` is set otherwise (empty = off; see the README).
+3. `fhc -p "$(cat prompt)" --model <model> --permission-mode acceptEdits --allowedTools "Bash" --output-format json`, in the background, with a Monitor on the result file. Use the cheapest model that fits (Sonnet 5.5 for mechanical fixes; Opus 5.5 only where judgement decides the result). `fhc --model sonnet` (also `sonnet[1m]`, a `claude-sonnet-*` id, or `opusplan`) runs stock Claude Code by default, not the FreeHand setup (haiku and opus keep it), unless `FHC_STOCK_MODELS` is set otherwise (empty = off; see the README). Without `--model`, fhc decides from the model Claude Code would pick (ANTHROPIC_MODEL, then a settings `model`) and says on stderr where it came from; pass `--model` anyway so the log names it.
 4. Read the diff yourself. Re-run the tests the report names. Plant a failure in the code under test and confirm the new test catches it, as the repo rules require.
    For a reproducing test (one that fails on the base), the plant runs the other way: apply the narrowest real fix and check the test passes. A change that only makes the assertion true (in that run, enlarging the field) proves nothing. Before calling it a bug, re-check the premise yourself against the code, not against the worker's report.
 5. Open the PR from the delegating session, following the project's rules.
+
+## Opus reviews and checks
+
+A hostile review, a re-review of a fix round, a change verdict or any other Opus check of a worker's diff passes the checks above, so it goes through "Choose the arm" like any task. When the arm is `fhc`, the delegating session launches it as `fhc -p "$(cat prompt)" --model opus ...` (step 3 below; read-only: add "change nothing" to the prompt), in a fresh worktree at the commit under review. Do not launch it as an Agent-tool subagent with `model: opus`: that runs stock Claude Code with the full prompt, not fhc (seen 2026-12-15 to 12-17: every Opus verdict on one machine ran that way). Only when the arm is `stock` does it run as a subagent, and the marker says so.
+
+- fhc has no skills: for a change verdict, paste the change-verdict skill's rubric (its SKILL.md) into the prompt, and ask for the same JSON block back.
+- The prompt keeps the "You are the delegated session: do this task yourself" line. It stops the reviewer from handing the check on; it does not stop the delegating session from running the check through fhc.
+- Sonnet workers and Opus checks are separate runs with separate markers and log rows: the worker's `setup stock`, the check's `setup freehand`.
 
 ## Isolation for review-style runs
 
@@ -80,7 +88,7 @@ For runs that must not see other files (calibrations, blind reviews): clean `CLA
 
 ## Measure it (every delegation)
 
-Append one JSON line per run to this machine's log (local, never committed), at the path `~/.claude/skills/fhc-delegate/arm.sh --log` prints. Fields: date, task, arm, mode (as printed by arm.sh, or `user`), model, fhc cost and turns from the JSON result, the thread's own cost for the same stretch (`bench/sessions.py` where that machine has it; otherwise write `null` and say it was not measured), wall time, and whether the diff was accepted as is. After about 20 delegations, compare with stock sessions of similar tasks. Until then, report only what the log shows.
+Append one JSON line per run to this machine's log (local, never committed), at the path `~/.claude/skills/fhc-delegate/arm.sh --log` prints. Fields: date, task, arm, mode (as printed by arm.sh, or `user`), model (the `--model` value only, no notes), setup (`freehand` or `stock`: what fhc really ran, from its stderr line or the run's `setup` file; `null` for arm `stock`), fhc cost and turns from the JSON result, the thread's own cost for the same stretch (`bench/sessions.py` where that machine has it; otherwise write `null` and say it was not measured), wall time, and whether the diff was accepted as is. After about 20 delegations, compare with stock sessions of similar tasks. Until then, report only what the log shows.
 
 ## Evidence so far (all measured 2026-12-10, list-price cost, one run each)
 

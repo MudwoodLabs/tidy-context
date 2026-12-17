@@ -2,15 +2,18 @@
 (fake_claude.py) and fhc-sub's "setup" field. No API calls."""
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
 sys.path.insert(0, os.path.join(ROOT, "hooks"))
 sys.path.insert(0, TESTS)
-from stock_models import DEFAULT, entries, family, is_stock, matches  # noqa: E402
+from stock_models import DEFAULT, entries, family, is_stock, matches, resolve  # noqa: E402
+from fhc_args import parse  # noqa: E402
 import test_launcher  # noqa: E402
 from test_delegate import Base, read_jsonl  # noqa: E402
 
@@ -68,10 +71,138 @@ class MatcherTest(unittest.TestCase):
         self.assertFalse(is_stock("sonnet", {"FHC_STOCK_MODELS": "haiku"}))
 
 
+    def test_bracket_suffix(self):
+        unset = {}
+        for model in ("sonnet[1m]", "claude-sonnet-5-5[1m]", "Sonnet[1M]"):
+            with self.subTest(model=model):
+                self.assertTrue(is_stock(model, unset))
+        for model in ("opus[1m]", "haiku[1m]", "claude-opus-5-5[1m]", "[1m]"):
+            with self.subTest(model=model):
+                self.assertFalse(is_stock(model, unset))
+        self.assertTrue(matches("claude-sonnet-5-5", "claude-sonnet-5-5[1m]"))   # a full id, with a suffix
+        self.assertTrue(matches("sonnet[1m]", "sonnet[1m]"))                     # exact entry still matches
+        self.assertFalse(matches("sonnet", "sonnet[1m][2m]"))                    # only one suffix comes off
+        self.assertFalse(is_stock("sonnet[1m]", {"FHC_STOCK_MODELS": ""}))
+
+    def test_opusplan(self):
+        self.assertTrue(is_stock("opusplan", {}))
+        self.assertTrue(is_stock("OpusPlan", {}))
+        self.assertTrue(is_stock("opusplan[1m]", {}))
+        self.assertFalse(is_stock("opusplan", {"FHC_STOCK_MODELS": "opus"}))
+        self.assertTrue(is_stock("opusplan", {"FHC_STOCK_MODELS": "opusplan"}))
+        self.assertFalse(is_stock("sonnet", {"FHC_STOCK_MODELS": "opusplan"}))   # opusplan entry: only opusplan
+        self.assertFalse(is_stock("opusplan", {"FHC_STOCK_MODELS": ""}))
+
+    def test_empty_list_routes_nothing(self):
+        off = {"FHC_STOCK_MODELS": ""}
+        for model in ("sonnet", "sonnet[1m]", "opusplan", "claude-sonnet-5-5", "haiku", "opus"):
+            self.assertFalse(is_stock(model, off), model)
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(data, f)
+
+
+class ResolveTest(unittest.TestCase):
+    """stock_models.resolve(): the model Claude Code would start with, with temp dirs only (no real ~/.claude,
+    managed paths injected)."""
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.start = os.path.join(self.tmp, "work")
+        self.config = os.path.join(self.tmp, "config")
+        self.managed = [os.path.join(self.tmp, "managed", "managed-settings.json")]
+        os.makedirs(self.start)
+        os.makedirs(self.config)
+
+    def resolve(self, *args, env=None):
+        return resolve(parse(list(args), env={}), env or {}, self.start, self.config, managed=self.managed)
+
+    def user(self, model):
+        write_json(os.path.join(self.config, "settings.json"), {"model": model})
+
+    def project(self, model):
+        write_json(os.path.join(self.start, ".claude", "settings.json"), {"model": model})
+
+    def local(self, model):
+        write_json(os.path.join(self.start, ".claude", "settings.local.json"), {"model": model})
+
+    def test_nothing_anywhere(self):
+        self.assertEqual(self.resolve("-p", "task"), (None, None))
+        self.assertFalse(is_stock(self.resolve("-p", "task")[0], {}))
+
+    def test_model_flag_wins(self):
+        self.user("sonnet")
+        self.assertEqual(self.resolve("-p", "task", "--model", "opus", env={"ANTHROPIC_MODEL": "sonnet"}),
+                         ("opus", "--model"))
+
+    def test_env_beats_settings(self):
+        self.user("opus[1m]")
+        self.local("opus")
+        write_json(self.managed[0], {"model": "haiku"})
+        self.assertEqual(self.resolve("-p", "task", env={"ANTHROPIC_MODEL": "sonnet"}),
+                         ("sonnet", "ANTHROPIC_MODEL"))
+
+    def test_settings_flag_beats_files(self):
+        self.user("opus")
+        self.project("opus")
+        self.local("opus")
+        write_json(os.path.join(self.start, "mine.json"), {"model": "sonnet[1m]"})
+        self.assertEqual(self.resolve("-p", "task", "--settings", "mine.json"),
+                         ("sonnet[1m]", "--settings mine.json"))
+        # only the last --settings counts, as in Claude Code
+        self.assertEqual(self.resolve("--settings", "mine.json", "--settings", '{"model": "haiku"}', "-p", "t"),
+                         ("haiku", "--settings"))
+        # a --settings without a model falls through to the files
+        self.assertEqual(self.resolve("--settings", '{"x": 1}', "-p", "t"),
+                         ("opus", os.path.join(self.start, ".claude", "settings.local.json")))
+
+    def test_managed_beats_settings_flag(self):
+        write_json(self.managed[0], {"model": "haiku"})
+        self.assertEqual(self.resolve("--settings", '{"model": "sonnet"}', "-p", "t"), ("haiku", self.managed[0]))
+
+    def test_local_project_user_order(self):
+        self.user("haiku")
+        self.assertEqual(self.resolve("-p", "t"), ("haiku", os.path.join(self.config, "settings.json")))
+        self.project("opus")
+        self.assertEqual(self.resolve("-p", "t"), ("opus", os.path.join(self.start, ".claude", "settings.json")))
+        self.local("sonnet")
+        self.assertEqual(self.resolve("-p", "t"),
+                         ("sonnet", os.path.join(self.start, ".claude", "settings.local.json")))
+
+    def test_setting_sources(self):
+        self.user("haiku")
+        self.project("sonnet")
+        self.local("sonnet")
+        self.assertEqual(self.resolve("--setting-sources", "user", "-p", "t"),
+                         ("haiku", os.path.join(self.config, "settings.json")))
+        self.assertEqual(self.resolve("--setting-sources", "project", "-p", "t"),
+                         ("sonnet", os.path.join(self.start, ".claude", "settings.json")))
+        self.assertEqual(self.resolve("--restricted", "-p", "t"), (None, None))
+
+    def test_empty_or_bad_model_value_skipped(self):
+        self.local("")
+        self.project(5)
+        self.user("haiku")
+        self.assertEqual(self.resolve("-p", "t"), ("haiku", os.path.join(self.config, "settings.json")))
+
+
 class StockLauncherTest(unittest.TestCase):
-    """fhc with and without a stock model, with test_launcher's setUp and fhc() helper."""
+    """fhc with and without a stock model, with test_launcher's setUp and fhc() helper. CLAUDE_CONFIG_DIR is an
+    empty temp folder and ANTHROPIC_MODEL is unset unless a test sets them, so the real ~/.claude/settings.json and
+    the caller's environment do not decide the setup."""
     setUp = test_launcher.LauncherTest.setUp
-    fhc = test_launcher.LauncherTest.fhc
+
+    def fhc(self, *args, **env):
+        env.setdefault("CLAUDE_CONFIG_DIR", os.path.join(self.tmp, "config"))
+        saved = os.environ.pop("ANTHROPIC_MODEL", None)
+        try:
+            return test_launcher.LauncherTest.fhc(self, *args, **env)
+        finally:
+            if saved is not None:
+                os.environ["ANTHROPIC_MODEL"] = saved
 
     def assert_fhc_setup(self, c):
         a = c["argv"]
@@ -225,6 +356,61 @@ class StockLauncherTest(unittest.TestCase):
         self.assertNotIn("FHC_HANDOFF", appended)
         p, calls, _ = self.fhc("--print", "--model", "opus", FHC_PANEL="1")
         self.assert_fhc_setup(calls[-1])
+
+    def resolved_lines(self, p):
+        return [line for line in p.stderr.splitlines() if line.startswith("fhc: no --model;")]
+
+    def test_bracket_suffix_runs_stock(self):
+        for model in ("sonnet[1m]", "claude-sonnet-5-5[1m]", "opusplan"):
+            with self.subTest(model=model):
+                shutil.rmtree(os.path.join(self.tmp, "cache", "fhc", "runs"), ignore_errors=True)  # one run dir
+                p, calls, run = self.fhc("-p", "task", "--model", model)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assert_stock_setup(calls[-1])
+                self.assertIn("model " + model, p.stderr)
+                self.assertEqual(self.resolved_lines(p), [])          # an explicit --model: no resolution line
+                self.assertEqual(test_launcher.read(os.path.join(run, "setup")), "stock %s\n" % model)
+
+    def test_no_model_anthropic_model_env_runs_stock(self):
+        p, calls, run = self.fhc("-p", "task", ANTHROPIC_MODEL="sonnet")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assert_stock_setup(calls[-1])
+        self.assertNotIn("--model", calls[-1]["argv"])
+        self.assertEqual(self.resolved_lines(p), ["fhc: no --model; Claude Code would use sonnet "
+                                                  "(from ANTHROPIC_MODEL): running stock Claude Code"])
+        self.assertEqual(test_launcher.read(os.path.join(run, "setup")), "stock sonnet\n")
+
+    def test_no_model_user_settings_opus_keeps_fhc(self):
+        cfg = os.path.join(self.tmp, "cfg")
+        write_json(os.path.join(cfg, "settings.json"), {"model": "opus[1m]"})
+        p, calls, run = self.fhc("-p", "task", CLAUDE_CONFIG_DIR=cfg)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assert_fhc_setup(calls[-1])
+        self.assertEqual(self.resolved_lines(p), ["fhc: no --model; Claude Code would use opus[1m] (from %s): "
+                                                  "keeping the FreeHand setup" % os.path.join(cfg, "settings.json")])
+        self.assertNotIn("FHC_STOCK_MODELS", p.stderr)
+        self.assertEqual(test_launcher.read(os.path.join(run, "setup")), "freehand opus[1m]\n")
+
+    def test_no_model_project_settings_sonnet_runs_stock(self):
+        write_json(os.path.join(self.work, ".claude", "settings.json"), {"model": "sonnet[1m]"})
+        p, calls, _ = self.fhc("-p", "task")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assert_stock_setup(calls[-1])
+        (line,) = self.resolved_lines(p)
+        self.assertIn("sonnet[1m] (from %s)" % os.path.join(os.path.realpath(self.work), ".claude", "settings.json"), line)
+
+    def test_no_model_nothing_set_prints_nothing(self):
+        p, calls, run = self.fhc("-p", "task")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assert_fhc_setup(calls[-1])
+        self.assertEqual(self.resolved_lines(p), [])
+        self.assertNotIn("Claude Code would use", p.stderr)
+        self.assertEqual(test_launcher.read(os.path.join(run, "setup")), "freehand\n")
+
+    def test_setup_file_for_explicit_fhc_model(self):
+        p, calls, run = self.fhc("-p", "task", "--model", "haiku")
+        self.assert_fhc_setup(calls[-1])
+        self.assertEqual(test_launcher.read(os.path.join(run, "setup")), "freehand haiku\n")
 
 
 class SubSetupTest(Base):
