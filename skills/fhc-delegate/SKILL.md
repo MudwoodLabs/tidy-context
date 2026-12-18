@@ -15,7 +15,6 @@ This skill is meant to apply to every task on a machine where it is installed, i
 
 - The task is specified well enough to be one prompt with a stated finish line (a fix plus a test, a review verdict, a measurement).
 - Bash is enough. fhc has no skills, no MCP, no web search, no subagents, and no Read/Edit tools.
-- The task does not touch paths the project marks as high-risk (files its instructions say need extra review). Prompt: "Do NOT edit any file listed as high-risk." In one trial, stock edited such a file despite that line and fhc did not (one sample).
 - The result can be checked afterwards by running something (tests, a probe, a diff), not only by reading the report.
 
 Do not gate on task length. Short tasks lose little, long ones gain more (reasoned, not yet measured; see "Measure it").
@@ -23,7 +22,8 @@ Do not gate on task length. Short tasks lose little, long ones gain more (reason
 ## Keep in the delegating session
 
 - Anything needing a decision from the user, a skill, MCP, the browser, web lookups, or a cross-project read.
-- High-risk-path work, security-review panels (`review:security-panel`) and Mythos runs. A single Opus review, re-review or change verdict is not in this list: see "Opus reviews and checks".
+- Security-review panels (`review:security-panel`) and Mythos runs. A single Opus review, re-review or change verdict is not in this list: see "Opus reviews and checks".
+- The extra review of high-risk-path work (files the project's instructions say need extra review). The work itself may be delegated; a high-risk diff is not done until the delegating session has read the diff itself, had it reviewed as the repo requires (an Opus review through `fhc --model opus`, see "Opus reviews and checks", plus a Mythos pass or security panel where the repo's Tier 2 rules ask for one), and checked with `git diff --stat` that no other high-risk file changed.
 - Merging, deploys, PRs, memory writes and the final report.
 
 ("The thread" below means the session that delegates and reports to the user.)
@@ -46,7 +46,7 @@ End the reply for every task that went through "Choose the arm" with one marker 
 - Delegated: `Ran on: fhc (mode random) · setup stock · sonnet · $0.30 · 54 s` (setup = what fhc really ran: `freehand`, or `stock` when fhc sent the model to stock Claude Code, read from fhc's stderr line `running stock Claude Code` or the run's `setup` file; model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price). A Sonnet run is `setup stock` by default, so never write it as if it ran the FreeHand setup.
 - Done in the thread: `Ran on: stock (mode random) · <thread model> · why: coin flip` (thread model = the model your session reports; write `model unknown` if you did not read it; add the cost only if you measured it).
 - Mode says never delegate: `Ran on: stock (mode stock) · <thread model> · why: delegation off`.
-- Skipped because the task failed a check above: `Ran on: stock (not delegable) · <thread model> · why: <short reason>`, a few words naming the check it failed, in the project's own terms where it has them: `high-risk path`, `needs MCP`, `needs a skill`, `needs the browser`, `needs a decision from the user`, `not checkable by running something`.
+- Skipped because the task failed a check above: `Ran on: stock (not delegable) · <thread model> · why: <short reason>`, a few words naming the check it failed, in the project's own terms where it has them: `needs MCP`, `needs a skill`, `needs the browser`, `needs a decision from the user`, `not checkable by running something`.
 
 - The user named stock for this task: `Ran on: stock (mode user) · <thread model> · why: user chose`.
 
@@ -64,6 +64,7 @@ Sessions on a machine with fhc installed have this skill; a hosted session elsew
 
 1. Fresh worktree from the repo's default branch, e.g. `origin/main` or `origin/master` (one per task). Run fhc inside it.
 2. Prompt file with: the task, the finish line, "do not commit, push, deploy or touch other directories", "say plainly what you could not run; do not claim a pass you did not see", and "You are the delegated session: do this task yourself. Do not hand it to fhc, fhc-delegate or another session, and do not write a 'Ran on:' line; the session that sent this task reports the arm." The delegate loads the same CLAUDE.md files as the thread, so without that line a rule there that says to delegate work, or to end reports with the marker, applies to it too (seen 2026-12-10: a delegated run weighed delegating again and wrote its own marker, naming no arm).
+   When the task touches high-risk paths, the brief names the high-risk files it may edit and says every other high-risk file stays untouched. In one trial (2026-12-10, one sample), stock Claude Code edited a high-risk file despite a "Do NOT edit any file listed as high-risk" line and fhc did not, so check the diff rather than trust the line.
    For a "does bug X happen" task, the claim is the delegating session's guess, so the brief must say so:
    - State it as a hypothesis ("I suspect X"), never as background fact.
    - Do not write the expected value or the assertion into the brief. Ask the worker to derive the expected value from the code's own accounting first, and to report `PREMISE: holds` or `PREMISE: fails` with the lines that show it, before writing any test.
