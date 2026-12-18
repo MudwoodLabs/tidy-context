@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Prints the arm for the next delegable task: "fhc" or "stock", and how it was chosen.
-# Mode: $FHC_DELEGATE_MODE, else the first word of ~/.config/fhc-delegate/mode, else "random".
-#   random  fair coin per task (/dev/urandom)    fhc  always fhc    stock  never delegate
+# Mode: $FHC_DELEGATE_MODE, else the first word of ~/.config/fhc-delegate/mode, else "fhc".
+#   fhc  always fhc (the default)    stock  never delegate    random  opt-in, for benchmarks: fair coin per task (/dev/urandom)
 # Anything else exits 2 rather than guessing.  --show prints the mode and its source; --log prints the log path.
 set -u
 mode="${FHC_DELEGATE_MODE:-}"
 if [ -z "$mode" ] && [ -r "$HOME/.config/fhc-delegate/mode" ]; then read -r mode _ < "$HOME/.config/fhc-delegate/mode"; fi
-mode="${mode:-random}"
+mode="${mode:-fhc}"
 if [ "${1:-}" = "--log" ]; then
   # The delegation log for this machine: $FHC_DELEGATE_LOG, else bench/ in this repo's clone if that folder exists
   # (an older layout kept its log there), else ~/.local/share/fhc-delegate/. Prints the path; creates the folder.
