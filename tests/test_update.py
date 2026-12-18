@@ -57,6 +57,10 @@ class ArmLogTest(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp()
         self.env = {"HOME": self.home, "PATH": os.environ["PATH"]}
+        self.env.pop("FHC_DELEGATE_MODE", None)
+
+    def arm(self, *a, **extra):
+        return subprocess.run([ARM, *a], env={**self.env, **extra}, capture_output=True, text=True)
 
     def log(self, **extra):
         r = subprocess.run([ARM, "--log"], env={**self.env, **extra}, capture_output=True, text=True)
@@ -79,6 +83,24 @@ class ArmLogTest(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "fhc mode=fhc")
         r = subprocess.run([ARM], env={**self.env, "FHC_DELEGATE_MODE": "bogus"}, capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)
+
+    def test_default_mode_is_fhc(self):
+        self.assertNotIn("FHC_DELEGATE_MODE", self.env)
+        r = self.arm()
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "fhc mode=fhc"), r.stderr)
+        r = self.arm("--show")
+        self.assertEqual(r.stdout.strip(), "mode=fhc (from default)")
+
+    def test_random_mode_still_flips(self):
+        for _ in range(20):
+            r = self.arm(FHC_DELEGATE_MODE="random")
+            self.assertIn(r.stdout.strip(), ("fhc mode=random", "stock mode=random"), r.stderr)
+
+    def test_mode_file_first_word(self):
+        os.makedirs(os.path.join(self.home, ".config", "fhc-delegate"))
+        with open(os.path.join(self.home, ".config", "fhc-delegate", "mode"), "w") as f:
+            f.write("stock  # note\n")
+        self.assertEqual(self.arm().stdout.strip(), "stock mode=stock")
 
 
 if __name__ == "__main__":

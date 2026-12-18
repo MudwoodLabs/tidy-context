@@ -35,22 +35,22 @@ For a task that passes the checks above, run `~/.claude/skills/fhc-delegate/arm.
 The user sets the mode, in this order of precedence:
 1. `FHC_DELEGATE_MODE` in the environment (per session),
 2. the first word of `~/.config/fhc-delegate/mode` (standing setting; delete the file to return to the default),
-3. default `random`: a fair coin per task, so the logged runs are an unbiased sample.
+3. default `fhc`: every delegable task goes to fhc; fhc then runs Sonnet as stock Claude Code (FHC_STOCK_MODELS, see the README), so the marker's setup says which ran.
 
-Modes: `random`, `fhc` (always delegate), `stock` (never delegate). Anything else makes the script exit 2; do not guess, ask the user. If the user names an arm for a task in words, use it and log mode=`user`.
+Modes: `fhc` (always delegate; the default), `stock` (never delegate), `random` (opt-in, for benchmarks only: a fair coin per task, so the logged runs are an unbiased sample). Anything else makes the script exit 2; do not guess, ask the user. If the user names an arm for a task in words, use it and log mode=`user`.
 
 ## Show which arm ran (visible in any Claude Code front end)
 
 End the reply for every task that went through "Choose the arm" with one marker line, as plain text on its own line, so it shows in the desktop app, the terminal and the VS Code panel alike:
 
-- Delegated: `Ran on: fhc (mode random) · setup stock · sonnet · $0.30 · 54 s` (setup = what fhc really ran: `freehand`, or `stock` when fhc sent the model to stock Claude Code, read from fhc's stderr line `running stock Claude Code` or the run's `setup` file; model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price). A Sonnet run is `setup stock` by default, so never write it as if it ran the FreeHand setup.
-- Done in the thread: `Ran on: stock (mode random) · <thread model> · why: coin flip` (thread model = the model your session reports; write `model unknown` if you did not read it; add the cost only if you measured it).
+- Delegated: `Ran on: fhc (mode fhc) · setup stock · sonnet · $0.30 · 54 s` (setup = what fhc really ran: `freehand`, or `stock` when fhc sent the model to stock Claude Code, read from fhc's stderr line `running stock Claude Code` or the run's `setup` file; model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price). A Sonnet run is `setup stock` by default, so never write it as if it ran the FreeHand setup.
+- Coin flip in the opt-in `random` mode landed on stock: `Ran on: stock (mode random) · <thread model> · why: coin flip` (thread model = the model your session reports; write `model unknown` if you did not read it; add the cost only if you measured it).
 - Mode says never delegate: `Ran on: stock (mode stock) · <thread model> · why: delegation off`.
 - Skipped because the task failed a check above: `Ran on: stock (not delegable) · <thread model> · why: <short reason>`, a few words naming the check it failed, in the project's own terms where it has them: `needs MCP`, `needs a skill`, `needs the browser`, `needs a decision from the user`, `not checkable by running something`.
 
 - The user named stock for this task: `Ran on: stock (mode user) · <thread model> · why: user chose`.
 
-Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell a coin flip from a task that could not be delegated.
+Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell delegation turned off, a task that could not be delegated, and (in `random` mode only) a coin flip apart.
 
 Use the mode exactly as `arm.sh` printed it, or `user` when the user named the arm. Never write a cost you did not read from a result. The marker is separate from the log line; write both.
 
