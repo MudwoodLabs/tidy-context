@@ -1,0 +1,3 @@
+# Repos whose sessions are always in scope for the fhc-delegate hooks, wherever the clone is.
+# One GitHub owner/name per line (matched against the clone's origin, case ignored). '#' starts a comment.
+# example-org/example-repo

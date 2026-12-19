@@ -1,0 +1,4 @@
+# Directory prefixes always in scope for the fhc-delegate hooks, even outside your home folder or under an
+# exempt prefix. One absolute path per line ('~/' means your home folder); a directory equal to it or below it
+# matches. '#' starts a comment.
+# ~/work/local-only-repos

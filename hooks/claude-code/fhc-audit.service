@@ -1,0 +1,7 @@
+[Unit]
+Description=fhc audit: weekly report of hands-on work vs fhc delegation (Claude Code transcripts)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/fhc-audit
+Nice=10
