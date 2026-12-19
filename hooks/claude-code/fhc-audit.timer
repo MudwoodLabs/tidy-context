@@ -1,0 +1,9 @@
+[Unit]
+Description=Run fhc-audit weekly (Monday 08:00 local)
+
+[Timer]
+OnCalendar=Mon *-*-* 08:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -39,6 +39,38 @@ branch), prints the new commits and remakes the links. Sessions already running 
 cases where it can lose or mangle files (see "Status" in the doc). `fhc-undo list` and `diff` are safe. `fhc-history WORDS` searches past sessions, fhc and stock alike. Details,
 limits and settings: [docs/undo-and-history.md](docs/undo-and-history.md).
 
+### Delegation hooks for stock Claude Code (`hooks/claude-code/`)
+
+`fhc-update --links` also installs four Claude Code hooks that push delegable work toward the `fhc-delegate` skill,
+and a weekly audit. `FHC_NO_CLAUDE_HOOKS=1 fhc-update --links` skips this step.
+
+| Hook (event) | What it does in a directory in scope |
+|---|---|
+| `fhc-delegate-guard.sh` (PreToolUse, Bash) | refuses a test run (pytest, npm test, vitest, ...) and says to hand it to fhc; `FHC_ARM=stock CMD` runs it anyway |
+| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`) |
+| `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one |
+| `fhc-delegate-reminder.sh` (SessionStart) | one line of context: delegable work goes through the skill |
+
+**Scope is on by default**: every directory under your home folder, except prefixes in
+`~/.config/fhc-delegate/exempt-paths` (created with `~/.claude`, `~/.config`, `~/.cache`, `~/.local`, `/tmp`).
+Repos listed in `guarded-repos` (GitHub `owner/name` of the origin) and prefixes in `guarded-paths` are in scope
+wherever they are, even under an exempt prefix. A line `~` in `exempt-paths` turns the default off, leaving only the
+two lists. Nothing outside your home folder is in scope unless listed. Inside an fhc run (`FHC_RUN_DIR` set) the hooks
+do nothing; any error makes them do nothing (fail open), and a Stop is never blocked twice in a row. The three lists
+are created from the `.example` files only when absent and never overwritten. The hooks are added to
+`~/.claude/settings.json` only when no hook there names the file yet; the old file is saved as
+`settings.json.bak-fhc-TIME` first, and no other entry is changed. Old real files in `~/.claude/hooks` with the same
+names are moved to `~/.cache/fhc/old-hooks-TIME/`.
+
+`fhc-audit` (linked into `~/.local/bin`) reads the transcripts modified in the last 7 days and the delegation log,
+and writes `~/.local/share/fhc-delegate/audit-DATE.md`: per session, hands-on calls, fhc runs, Agent calls and
+`Ran on:` lines, flagging sessions with 30 or more hands-on calls and no fhc run. It exits 1 when it read no
+transcript. On Linux the weekly timer (Monday 08:00) is copied to `~/.config/systemd/user` but not enabled:
+`systemctl --user daemon-reload && systemctl --user enable --now fhc-audit.timer`.
+
+To remove: delete the four entries from `~/.claude/settings.json` (or restore the backup), the links in
+`~/.claude/hooks`, and `systemctl --user disable --now fhc-audit.timer`.
+
 ## Use in any project
 
 ```bash

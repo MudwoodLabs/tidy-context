@@ -1,0 +1,8 @@
+# Directory prefixes under your home folder that the fhc-delegate hooks leave alone. By default every directory
+# under your home folder is in scope. One absolute path per line ('~/' means your home folder); '#' starts a comment.
+# A line with only ~ exempts the whole home folder: then only guarded-repos and guarded-paths are in scope.
+~/.claude
+~/.config
+~/.cache
+~/.local
+/tmp
