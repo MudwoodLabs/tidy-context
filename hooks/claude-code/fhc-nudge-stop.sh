@@ -46,6 +46,13 @@ delegation off or coin flip: \bdelegation (is |was |turned )?off\b|\bcoin[- ]?fl
 secrets or credentials: \b(secrets?|credentials?)\b
 Mythos or security panel: \bmythos\b|\bsecurity[- ](review )?panel
 PR, merge, deploy, release: \bPRs?\b|\bpull requests?\b|\bmerg(e|es|ed|ing)\b|\bdeploy|\breleas(e|es|ed|ing)\b
+push or publish: \bpush(es|ed|ing)?\b|\bpublish(es|ed|ing)?\b
+production: \bprod(uction)?\b
+staging: \bstaging\b
+sandbox: \bsandbox(es|ed)?\b
+approval: \bapprov(ed|als?)\b
+cross-project read: \bcross-project\b
+memory writes: \bmemory writes?\b|\b(writ(e|es|ing|ten)|wrote|sav(e|es|ed|ing)|updat(e|es|ed|ing)) [^.;]{0,20}(?<!from )\bmemor(y|ies)\b(?![- ](leak|usage|use|limit))
 delegated part done: \bstep 4\b|\bplant(s|ed|ing)?\b|\bdelegated part\b|(?<!fhc-)\b(delegate|worker|fhc)'s [^.;]{0,30}\b(diff|work|tests?|changes?|result|report)\b|\b(review|check|verif|re-?r[au]n)[^.;]{0,40}\b(delegate|worker)\b(?! skill)
 EOF
 

@@ -107,11 +107,11 @@ class LauncherSwapTest(unittest.TestCase):
         self.assertEqual(len([x for x in p.stderr.splitlines() if "is not the newest" in x]), 1, p.stderr)
 
     def test_older_sonnet_swapped_then_routed_stock(self):
-        p, calls, _ = self.fhc("-p", "task", "--model", "claude-sonnet-5")
+        p, calls, _ = self.fhc("-p", "task", "--model", "claude-sonnet-5", FHC_STOCK_MODELS="sonnet")
         self.assertEqual(p.returncode, 0, p.stderr)
         a = calls[-1]["argv"]
         self.assertEqual(a[a.index("--model") + 1], "claude-sonnet-5-6")
-        self.assertNotIn("--system-prompt", a)                        # stock Claude Code (FHC_STOCK_MODELS default)
+        self.assertNotIn("--system-prompt", a)                        # stock Claude Code (FHC_STOCK_MODELS)
         self.assertIn("model claude-sonnet-5-6 is in FHC_STOCK_MODELS", p.stderr)
 
     def test_alias_passes_through(self):

@@ -155,11 +155,15 @@ case_ "bold marker, bad reason -> block-why"              block-why "$W/orig" "$
 for w in "needs a decision from the user" "your call" "needs MCP" "needs a skill" "web lookup" "not checkable by running something" \
          "user chose" "the user chose stock" "delegation off" "coin flip" "handles secret values" "uses credentials" "a Mythos run" \
          "security panel" "PR and merge" "production deploy" "cut the release" "delegated part done" "the skill's step 4 check" \
-         "review of the delegate's diff" "re-ran the worker's tests" "plants after the hand-off" "NEEDS mcp" "needs the browser and MCP" "it can’t be checked"; do
+         "review of the delegate's diff" "re-ran the worker's tests" "plants after the hand-off" \
+         "git push only" "pushed the fix to the branch" "publish to the store" "published the package" "prod check" "a production delete" \
+         "writes to the staging database" "needs the sandbox host" "the A/B run the user approved" "waits for approval" \
+         "needs a cross-project read" "memory writes" "writes memory and a handoff" "saved two memories" "NEEDS mcp" "needs the browser and MCP" "it can’t be checked"; do
   case_ "accepted: $w" pass "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
 done
 for w in "short" "needs this session's context" "one-line fix" "I chose to do it here" "no fhc-delegate skill loaded" "my decision" \
-         "not delegated" "fhc-delegate's arm.sh was not run" "prompt too long" "implants data" "quick review"; do
+         "not delegated" "fhc-delegate's arm.sh was not run" "prompt too long" "implants data" "quick review" \
+         "a product page fix" "read the memory usage graph" "fixed a memory leak" "wrote it from memory" "read two projects" "stage the files"; do
   case_ "not accepted: $w" block-why "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
 done
 case_ "browser reason, no browser call -> block-why"      block-why "$W/orig" "$(t < <(U go; AB; TR; WHY "needs the browser"))" false 8
