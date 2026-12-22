@@ -20,7 +20,7 @@ import json, os, shutil, sys, tempfile, time
 HERE = os.path.dirname(os.path.realpath(__file__))
 HOOKS = ["fhc-scope.sh", "fhc-nudge-counter.sh", "fhc-nudge-stop.sh", "fhc-delegate-guard.sh", "fhc-delegate-reminder.sh"]
 # (event, matcher or None, file): where each hook is registered in settings.json
-REGISTER = [("PostToolUse", "Bash|Read|Grep|Glob|Skill", "fhc-nudge-counter.sh"),
+REGISTER = [("PostToolUse", "Bash|Read|Grep|Glob", "fhc-nudge-counter.sh"),
             ("Stop", None, "fhc-nudge-stop.sh"),
             ("PreToolUse", "Bash", "fhc-delegate-guard.sh"),
             ("SessionStart", None, "fhc-delegate-reminder.sh")]

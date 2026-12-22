@@ -47,8 +47,8 @@ and a weekly audit. `FHC_NO_CLAUDE_HOOKS=1 fhc-update --links` skips this step.
 | Hook (event) | What it does in a directory in scope |
 |---|---|
 | `fhc-delegate-guard.sh` (PreToolUse, Bash) | refuses a test run (pytest, npm test, vitest, ...) and says to hand it to fhc; `FHC_ARM=stock CMD` runs it anyway |
-| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`) |
-| `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one |
+| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`). Only a command that launches fhc (`fhc ... -p` or `fhc-sub`) restarts the count; a quoted mention, `fhc --help` or loading the skill does not |
+| `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one, or made 8 or more (`FHC_NUDGE_WHY_MIN`) without launching fhc and its last `Ran on: stock` line gives a `why:` that names none of the accepted reasons (list at the top of the script; "browser" needs a browser tool call in the turn). The last rule is off when the mode is `stock` |
 | `fhc-delegate-reminder.sh` (SessionStart) | one line of context: delegable work goes through the skill |
 
 **Scope is on by default**: every directory under your home folder, except prefixes in

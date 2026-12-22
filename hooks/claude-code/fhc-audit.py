@@ -11,8 +11,9 @@ Per session (one transcript file), main chain only (lines with isSidechain are s
   agents     tool_use blocks named Agent or Task
   ran-on     lines starting "Ran on:" (optionally bold) in assistant text and in the message of send_message /
              post_message tool inputs
-  kind       "human" if a user line has turnOrigin "human", "headless" if user lines carry only turnOrigin "sdk"
-             (fhc workers, benches, claude -p), else "unknown" (older transcripts). A heuristic, not a fact.
+  kind       "human" if a user line has turnOrigin "human", "headless" if one has "sdk" and none has "human" or
+             "peer" (fhc workers, benches, claude -p; other origins such as "task_notification" do not matter), else
+             "unknown" (older transcripts, sessions another session wrote to). A heuristic, not a fact.
 Each real file is read once (project folders may be symlinks to others). Sorted by hands-on - 10 * fhc runs, highest first. Flagged: kind is not headless, >= 30 hands-on, 0 fhc runs.
 The report states what was read. Exit 1 when no transcript was read (a vacuous run fails), 2 on a usage error.
 
@@ -81,7 +82,7 @@ def scan(path):
                     msg = inp.get("message", inp.get("text", ""))
                     s["ranon"] += len(RAN_RE.findall(str(msg).replace("\\n", "\n")))
     o = s["origins"]
-    s["kind"] = "human" if o.get("human") else ("headless" if o and set(o) <= {"sdk"} else "unknown")
+    s["kind"] = "human" if o.get("human") else ("headless" if o.get("sdk") and not o.get("peer") else "unknown")
     return s
 
 

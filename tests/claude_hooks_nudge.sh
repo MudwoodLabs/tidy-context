@@ -9,7 +9,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 SUT="${SUT_DIR:-$(dirname "$HERE")}"
 STOP="$SUT/fhc-nudge-stop.sh"; COUNTER="$SUT/fhc-nudge-counter.sh"
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
-unset FHC_RUN_DIR FHC_NUDGE_STOP_MIN FHC_NUDGE_THRESHOLD FHC_EXEMPT_PATHS
+unset FHC_RUN_DIR FHC_NUDGE_STOP_MIN FHC_NUDGE_WHY_MIN FHC_NUDGE_THRESHOLD FHC_EXEMPT_PATHS FHC_DELEGATE_MODE
 export FHC_NUDGE_THRESHOLD=1000 FHC_NUDGE_CONFIG=/nonexistent
 export FHC_GUARDED_REPOS="$W/repos" FHC_GUARDED_PATHS="$W/paths"
 # Default-on scope: a fake HOME, so the dirs below ($W, under /tmp) are outside it and only the lists guard them.
@@ -34,7 +34,11 @@ SEND() { jq -nc --arg v "$1" --arg m "$2" --arg l "${3:-}" '{type:"assistant",me
 P=posted_to_shared_channel; A=sent_to_shared_agent
 RAN=$'Done.\nRan on: stock (not delegable) · opus · why: test'
 
-# case NAME EXPECT(block-posted|block-text|pass|unguarded)[/nostate] CWD TRANSCRIPT_FILE [ACTIVE] [CALLS] [PAYLOAD_MSG] [PRESTATE]
+C()  { jq -nc --arg c "$1" '{type:"assistant",message:{content:[{type:"tool_use",name:"Bash",input:{command:$c}}]}}'; }
+TOOL() { jq -nc --arg n "$1" '{type:"assistant",message:{content:[{type:"tool_use",name:$n,input:{}}]}}'; }
+WHY() { AT $'Done.\nRan on: stock (not delegable) · opus · why: '"$1"; }
+
+# case NAME EXPECT(block-posted|block-text|block-why|pass|unguarded)[/nostate] CWD TRANSCRIPT_FILE [ACTIVE] [CALLS] [PAYLOAD_MSG] [PRESTATE]
 # CALLS=0 with no PRESTATE means no counter state file exists; "/nostate" asserts the Stop did not create one.
 # PRESTATE = state file content written before the counter runs (e.g. "7 7 0 0": state exists, turn 0).
 case_() {
@@ -51,6 +55,7 @@ case_() {
       | FHC_NUDGE_STATE_DIR="$sd" "$STOP")"
   if [ -z "$out" ]; then got=pass
   elif jq -e '.decision=="block" and (.reason|test("last message you posted"))' <<<"$out" >/dev/null; then got=block-posted
+  elif jq -e '.decision=="block" and (.reason|test("Name which of the skill.s checks the work failed, or hand the remaining delegable part to fhc"))' <<<"$out" >/dev/null; then got=block-why
   elif jq -e '.decision=="block"' <<<"$out" >/dev/null; then got=block-text
   else got="other:$out"; fi
   st="$(cat "$sd/sess/state" 2>/dev/null || echo none)"
@@ -121,6 +126,95 @@ case_ "missing transcript, payload marker -> pass"        pass "$W/orig" "$W/nop
 case_ "missing transcript, no marker -> old text block"   block-text "$W/orig" "$W/nope.jsonl"
 FHC_RUN_DIR=/x case_ "FHC_RUN_DIR set -> exempt (no state)" unguarded "$W/orig" "$NOM"
 FHC_RUN_DIR=/x case_ "FHC_RUN_DIR set, posted w/o, 1 call -> exempt" unguarded "$W/orig" "$(t < <(U go; AB; TR; SEND $P "report only"))" false 1
+# ---- why rule: 8+ calls, no launch, a stock reason that is not one of the checks ----
+BAD="only read the logs"
+WB=$(t < <(U go; AB; TR; WHY "$BAD"))
+case_ "8 calls, reason not on the list -> block-why"      block-why "$W/orig" "$WB" false 8
+case_ "7 calls, same reason -> pass"                      pass      "$W/orig" "$WB" false 7
+case_ "20 calls, path-guarded -> block-why"               block-why "$W/gp/sub" "$WB" false 20
+case_ "8 calls, unguarded -> pass"                        unguarded "$W/plain" "$WB" false 8
+case_ "8 calls, stop_hook_active -> pass"                 pass      "$W/orig" "$WB" true 8
+FHC_NUDGE_WHY_MIN=4 case_ "FHC_NUDGE_WHY_MIN=4, 4 calls -> block-why" block-why "$W/orig" "$WB" false 4
+FHC_NUDGE_WHY_MIN=2 case_ "WHY_MIN below STOP_MIN, 2 calls -> block-why" block-why "$W/orig" "$WB" false 2
+FHC_NUDGE_WHY_MIN=9 case_ "FHC_NUDGE_WHY_MIN=9, 8 calls -> pass" pass "$W/orig" "$WB" false 8
+FHC_NUDGE_WHY_MIN=x case_ "FHC_NUDGE_WHY_MIN invalid -> default 8" block-why "$W/orig" "$WB" false 8
+FHC_RUN_DIR=/x case_ "why rule: FHC_RUN_DIR -> exempt"    unguarded "$W/orig" "$WB" false 8
+case_ "8 calls, garbage transcript, bad reason in payload -> pass" pass "$W/orig" "$(printf 'not json\n{broken\n' | t)" false 8 "Ran on: stock · opus · why: $BAD"
+case_ "8 calls, missing transcript, bad reason in payload -> pass" pass "$W/orig" "$W/nope.jsonl" false 8 "Ran on: stock · opus · why: $BAD"
+case_ "bad reason only in last_assistant_message -> block-why" block-why "$W/orig" "$(t < <(U go; AB; TR))" false 8 "Ran on: stock · opus · why: $BAD"
+case_ "bad reason in the posted message -> block-why"     block-why "$W/orig" "$(t < <(U go; AB; TR; SEND $P "Ran on: stock · opus · why: $BAD"))" false 8
+case_ "posted without marker still wins -> block-posted"  block-posted "$W/orig" "$(t < <(U go; AB; TR; SEND $P "report only"; WHY "$BAD"))" false 8
+case_ "no marker at 8 calls still -> block-text"          block-text "$W/orig" "$NOM" false 8
+case_ "only a Ran on: fhc line -> pass"                   pass "$W/orig" "$(t < <(U go; AB; TR; AT "Ran on: fhc (mode fhc) · opus"))" false 8
+case_ "stock line without why: -> pass"                   pass "$W/orig" "$(t < <(U go; AB; TR; AT "Ran on: stock (mode fhc) · opus"))" false 8
+case_ "last stock line decides: bad then good -> pass"    pass "$W/orig" "$(t < <(U go; WHY "$BAD"; AB; TR; WHY "needs MCP"))" false 8
+case_ "last stock line decides: good then bad -> block"   block-why "$W/orig" "$(t < <(U go; WHY "needs MCP"; AB; TR; WHY "$BAD"))" false 8
+case_ "good line only inside a Bash command -> block"     block-why "$W/orig" "$(t < <(U go; WHY "$BAD"; C $'cat >brief <<E\nRan on: stock · x · why: needs MCP\nE'; TR))" false 8
+case_ "bold marker, bad reason -> block-why"              block-why "$W/orig" "$(t < <(U go; AB; TR; AT "**Ran on:** stock · opus · why: $BAD"))" false 8
+# every accepted reason, then near misses that use the same words
+for w in "needs a decision from the user" "your call" "needs MCP" "needs a skill" "web lookup" "not checkable by running something" \
+         "user chose" "the user chose stock" "delegation off" "coin flip" "handles secret values" "uses credentials" "a Mythos run" \
+         "security panel" "PR and merge" "production deploy" "cut the release" "delegated part done" "the skill's step 4 check" \
+         "review of the delegate's diff" "re-ran the worker's tests" "plants after the hand-off" "NEEDS mcp" "needs the browser and MCP" "it can’t be checked"; do
+  case_ "accepted: $w" pass "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
+done
+for w in "short" "needs this session's context" "one-line fix" "I chose to do it here" "no fhc-delegate skill loaded" "my decision" \
+         "not delegated" "fhc-delegate's arm.sh was not run" "prompt too long" "implants data" "quick review"; do
+  case_ "not accepted: $w" block-why "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
+done
+case_ "browser reason, no browser call -> block-why"      block-why "$W/orig" "$(t < <(U go; AB; TR; WHY "needs the browser"))" false 8
+for b in mcp__claude-in-chrome__navigate mcp__playwright__click mcp__x__Browser_open; do
+  case_ "browser reason, $b -> pass"                      pass "$W/orig" "$(t < <(U go; AB; TOOL "$b"; TR; WHY "needs the browser"))" false 8
+done
+case_ "browser call in the previous turn only -> block"   block-why "$W/orig" "$(t < <(U one; TOOL mcp__playwright__click; U two; AB; TR; WHY "needs the browser"))" false 8
+case_ "fhc launched this turn, bad reason -> pass"        pass "$W/orig" "$(t < <(U go; C 'cd x && fhc -p "$(cat b)" --model opus'; TR; WHY "$BAD"))" false 8
+case_ "fhc launched in the previous turn only -> block"   block-why "$W/orig" "$(t < <(U one; C 'fhc -p x'; U two; AB; TR; WHY "$BAD"))" false 8
+# mode, from arm.sh --show: stock never blocks, no valid mode fails open
+FHC_DELEGATE_MODE=stock case_ "mode stock (env) -> pass"  pass "$W/orig" "$WB" false 8
+FHC_DELEGATE_MODE=random case_ "mode random -> block-why" block-why "$W/orig" "$WB" false 8
+FHC_DELEGATE_MODE=bogus case_ "mode invalid -> pass"      pass "$W/orig" "$WB" false 8
+mkdir -p "$HOME/.config/fhc-delegate"; echo "stock # note" >"$HOME/.config/fhc-delegate/mode"
+case_ "mode stock (file) -> pass"                         pass "$W/orig" "$WB" false 8
+rm "$HOME/.config/fhc-delegate/mode"
+# only the last 2 MB is read: a turn that starts before it might hide a launch
+big() { head -c 2100000 /dev/zero | tr '\0' x | jq -Rc '{type:"user",message:{role:"user",content:[{type:"tool_result",content:.}]}}'; }
+case_ "turn starts before the 2 MB tail -> pass"          pass "$W/orig" "$(t < <(U go; C 'fhc -p x'; big; WHY "$BAD"))" false 8
+case_ "long transcript, turn starts in the tail -> block" block-why "$W/orig" "$(t < <(U one; big; U go; AB; TR; WHY "$BAD"))" false 8
+mkdir -p "$W/bin"; printf '#!/bin/sh\nexit 2\n' >"$W/bin/awk"; chmod +x "$W/bin/awk"
+PATH="$W/bin:$PATH" case_ "launch detection cannot run -> pass" pass "$W/orig" "$(t < <(U go; C 'pgrep fhc'; TR; WHY "$BAD"))" false 8
+
+# ---- launch detection, seen by both hooks ----
+# launch_case EXPECT(launch|mention) COMMAND: one counter call on state "5 5 0 5" (a launch zeroes "since" only), and a Stop on a
+# turn whose transcript holds that command and a bad reason.
+launch_case() {
+  local sd="$W/l$n" st want; n=$((n+1))
+  mkdir -p "$sd/sess"; echo "5 5 0 5" >"$sd/sess/state"
+  jq -nc --arg c "$W/orig" --arg k "$2" '{session_id:"sess",cwd:$c,tool_name:"Bash",tool_input:{command:$k}}' | FHC_NUDGE_STATE_DIR="$sd" "$COUNTER" >/dev/null
+  st="$(cat "$sd/sess/state")"; [ "$1" = launch ] && want="5 0 0 5" || want="6 6 0 6"
+  if [ "$st" = "$want" ]; then pass=$((pass+1)); printf 'PASS counter %s: %q\n' "$1" "$2"
+  else fail=$((fail+1)); printf 'FAIL counter %s: %q state=[%s]\n' "$1" "$2" "$st"; fi
+  case_ "stop $1: $(tr '\n' ' ' <<<"${2:0:45}")" "$([ "$1" = launch ] && echo pass || echo block-why)" "$W/orig" "$(t < <(U go; C "$2"; TR; WHY "$BAD"))" false 8
+}
+# shellcheck disable=SC2016,SC2088  # the commands are literal text
+for c in 'fhc -p x' 'fhc --model opus --print "a b"' 'fhc "a; b | c" -p' 'fhc-sub --model haiku "task"' 'echo task | fhc-sub' \
+         '/opt/tc/fhc -p x' '~/tools/tc/fhc -p x' '"$HOME/bin/fhc" -p x' 'cd X && fhc -p x' 'cd X; fhc -p x' 'env -u VAR fhc -p x' \
+         'env -u A -u B C=1 fhc -p x' 'VAR= fhc -p x' 'FHC_STOCK_MODELS= A="b c" timeout 1200 fhc -p x' 'nohup fhc -p x >o 2>&1 &' \
+         'setsid nohup fhc -p x' 'timeout -k 10 5m fhc -p x' 'timeout --signal=TERM 60 fhc -p x' '(cd X && fhc -p x)' 'r="$(fhc -p x)"' \
+         "bash -c 'cd X && fhc -p x'" 'for i in 1 2; do fhc -p $i; done' 'if true; then fhc -p x; fi' $'fhc --model opus \\\n  -p x' \
+         $'cat >b <<\'E\'\ndon\'t stop\nE\nfhc -p "$(cat b)"' $'p="$(cat <<\'E\'\nit\'s (a\nE\n)"; fhc -p "$p"' $'# a note, don\'t\nfhc -p x'; do
+  launch_case launch "$c"
+done
+# shellcheck disable=SC2016
+for c in "pgrep -f 'x|fhc|y'" "pgrep -af 'fhc -p'" 'pgrep -f "a;fhc -p b"' 'fhc-audit --days 7' 'fhc --help' 'fhc --help -p' 'fhc-sub --help' 'fhc-update --links' \
+         'fhc --wait' 'which fhc' 'which fhc; mkdir -p x' 'fhc --version | grep -p x' 'grep -r "fhc -p" .' 'cat fhc -p' "echo 'run; fhc -p x'" 'ls # fhc -p x' \
+         $'cat >b <<\'E\'\nfhc -p x\nE' $'cat >b <<-E\n\tfhc -p x\n\tE\nls' 'git log --grep "$(echo fhc -p)"' 'ls /opt/fhc/ -p' "bash -c 'echo fhc -p'"; do
+  launch_case mention "$c"
+done
+# the skill alone neither resets nor counts
+sd="$W/skill"; mkdir -p "$sd/sess"; echo "5 5 0 5" >"$sd/sess/state"; n=$((n+1))
+jq -nc --arg c "$W/orig" '{session_id:"sess",cwd:$c,tool_name:"Skill",tool_input:{skill:"fhc-delegate"}}' | FHC_NUDGE_STATE_DIR="$sd" "$COUNTER" >/dev/null
+if [ "$(cat "$sd/sess/state")" = "5 5 0 5" ]; then pass=$((pass+1)); echo "PASS counter: loading the skill leaves the state alone"
+else fail=$((fail+1)); echo "FAIL counter: loading the skill changed the state to [$(cat "$sd/sess/state")]"; fi
 echo "---- $pass passed, $fail failed, $n cases"
-[ "$n" -ge 45 ] || { echo "FAIL: only $n cases ran"; exit 99; }
+[ "$n" -ge 200 ] || { echo "FAIL: only $n cases ran"; exit 99; }
 exit "$fail"

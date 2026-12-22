@@ -17,6 +17,8 @@ This skill is meant to apply to every task on a machine where it is installed, i
 - Bash is enough. fhc has no skills, no MCP, no web search, no subagents, and no Read/Edit tools.
 - The result can be checked afterwards by running something (tests, a probe, a diff), not only by reading the report.
 
+If only one step of a job fails a check, delegate the rest and name the step you kept.
+
 Do not gate on task length. Short tasks lose little, long ones gain more (reasoned, not yet measured; see "Measure it").
 
 ## Keep in the delegating session
@@ -50,7 +52,7 @@ End the reply for every task that went through "Choose the arm" with one marker 
 
 - The user named stock for this task: `Ran on: stock (mode user) · <thread model> · why: user chose`.
 
-Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell delegation turned off, a task that could not be delegated, and (in `random` mode only) a coin flip apart.
+Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell delegation turned off, a task that could not be delegated, and (in `random` mode only) a coin flip apart. The `why:` must name the failed check. A short read or status turn needs no more than its reason, but on a turn with 8 or more hands-on calls and no fhc launch the Stop hook questions any reason that names none of the checks.
 
 Use the mode exactly as `arm.sh` printed it, or `user` when the user named the arm. Never write a cost you did not read from a result. The marker is separate from the log line; write both.
 

@@ -32,6 +32,16 @@ flag="$(sed -n '/^## Flagged/,/^## All/p' <<<"$out")"
 chk "flagged section has s1 only" "s1.jsonl" "$(grep -oE 's[0-9]\.jsonl' <<<"$flag" | tr '\n' ' ' | xargs)"
 # shellcheck disable=SC2016  # a literal $ in the expected text
 chk "log summary" 1 "$(grep -c '1 entries (0 not JSON), 1 dated in the window; by arm/model: fhc/opus 1; fhc cost in the window \$1.50' <<<"$out")"
+# kinds: a worker with a background-task line is headless; a session another session talks to is not
+mkdir -p "$W/k/proj"
+kind() { local f="$W/k/proj/$1.jsonl" o; shift; for o in "$@"; do jq -nc --arg o "$o" '{type:"user",turnOrigin:$o,message:{content:"go"}}'; done >"$f"
+         for _ in $(seq 1 40); do tu Bash '{"command":"ls"}'; done >>"$f"; }
+kind w1 sdk task_notification; kind w2 sdk peer; kind w3 peer; kind w4 human sdk task_notification; kind w5 task_notification
+out="$("$A" --projects "$W/k" --log "$W/log.jsonl" --stdout)"
+chk "kinds by turnOrigin" "headless unknown unknown human unknown" \
+  "$(sed -n '/^## All/,$p' <<<"$out" | grep -E 'w[0-9]\.jsonl' | awk -F'|' '{gsub(/ /,""); print $11, $3}' | sort | cut -d' ' -f2 | xargs)"
+chk "worker with a task_notification not flagged, the others are" "w2.jsonl w3.jsonl w4.jsonl w5.jsonl" \
+  "$(sed -n '/^## Flagged/,/^## All/p' <<<"$out" | grep -oE 'w[0-9]\.jsonl' | sort | xargs)"
 "$A" --projects "$W/empty" --log "$W/log.jsonl" --stdout >/dev/null 2>"$W/err"; rc=$?
 chk "vacuous run exits 1" 1 "$rc"
 chk "vacuous run says so" 1 "$(grep -c 'read 0 transcripts' "$W/err")"
