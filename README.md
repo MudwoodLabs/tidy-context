@@ -545,11 +545,12 @@ Read the table with these limits:
   says nothing about which setup is better.
 - The 5.6 runs used a newer Claude Code than the 5.5 runs (2.1.354 against 2.1.310), so 5.5 against 5.6 is
   not a controlled comparison.
-- The planted-defect reviews used commits in a private Python codebase with known defects planted in them, in rounds of
-  5, 4 and 5 defects, 3 runs each: 42 per setup. A defect counts as caught only if the review names the file or function
-  and the actual fault. On Fable 5.2 not all 42 could be graded: one fhc review had only a closing note, and two stock
-  runs hit the time limit and left no result. Every defect that could be graded was caught, so those rows compare cost,
-  not quality.
+- The planted-defect reviews used commits in a private Python codebase, in rounds of 5, 4 and 5 planted defects, 3 runs
+  each: 9 runs and 42 defects per setup. The other 6 of the 15 runs reviewed control commits with nothing planted. A defect
+  counts as caught only if the review names the file or function and the actual fault. On Fable 5.2 two stock runs hit
+  the time limit and left no result (one with 5 planted defects, one control), and one fhc review was only a closing
+  note, in which 1 of its 4 defects could be graded. Every defect that could be graded was caught, so those rows compare
+  cost, not quality.
 
 #### The harder Fable 5.2 review test (2026-12-21)
 

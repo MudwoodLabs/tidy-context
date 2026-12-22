@@ -98,6 +98,8 @@ class CheckPrivateTest(unittest.TestCase):
         r = self.run_tool("--file", *paths[:2])
         self.assertEqual(r.returncode, 0)
         self.assertIn(paths[1], r.stderr)
+        r = self.run_tool("--file", paths[2], "--file", paths[0])                      # a repeated --file adds, not replaces
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
 
     def test_a_file_that_cannot_be_read_is_not_clean(self):
         paths = self.files("clean\n") + [os.path.join(self.dir, "commit message")]   # e.g. the old PATH NAME usage

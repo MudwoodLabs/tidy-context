@@ -117,7 +117,7 @@ def main():
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--diff", nargs=2, metavar=("BASE", "HEAD"))
     g.add_argument("--staged", action="store_true")
-    g.add_argument("--file", nargs="+", metavar="PATH")
+    g.add_argument("--file", nargs="+", action="extend", metavar="PATH")   # extend: --file A --file B scans both
     g.add_argument("--tree", action="store_true")
     ap.add_argument("--name", help="with --file and one PATH: the label to show instead of the path")
     ap.add_argument("--patterns", metavar="FILE", help="the private list, when $PRIVATE_PATTERNS is not set")

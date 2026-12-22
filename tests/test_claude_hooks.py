@@ -50,7 +50,7 @@ class ReadmeClaims(unittest.TestCase):
         self.assertEqual(len(partial), 1)
         for cell in partial[0][4:6]:
             self.assertIn("of the defects that could be graded", cell)
-        self.assertIn("rounds of 5, 4 and 5 defects, 3 runs each: 42 per setup", self.flat)
+        self.assertIn("rounds of 5, 4 and 5 planted defects, 3 runs each: 9 runs and 42 defects per setup", self.flat)
 
     def test_hook_requirements_are_stated(self):
         section = self.flat.split("### Delegation hooks for stock Claude Code")[1].split("## Use in any project")[0]

@@ -43,22 +43,22 @@ fhc_guarded "$cwd" || exit 0
 # use, so each name must itself be accepted. Every bullet of the skill's "Delegate when" and "Keep in the delegating
 # session" sections has a reason in tests/claude_hooks_nudge.sh: add the bullet's words here when one is added there.
 IFS= read -r -d '' ACCEPTED <<'EOF'
-decision from the user: \b(needs?|requires?) [^.;]{0,20}\bdecision|\b(needs?|requires?|wait(s|ing)? (for|on)) (your|user|(the |a )?user's) (input|answer|reply|go-ahead)\b|\binput from (the user|you)\b|\bdecisions? (from|by|for) (the user|you)\b|\b(your|user's) (decision|call|approval)\b
-not specified well enough: (\bnot|n't) ([a-z]+ ){0,2}specified\b|\bunder-?specified\b
+decision from the user: \b(needs?|requires?) [^.;]{0,20}\bdecision|\b(needs?|requires?|wait(s|ing)? (for|on)) (your|user|(the |a )?user's) (input|answer|reply|go-ahead)\b|\bneeds? (the user|you) to (decide|choose|answer|approve)\b|\binput from (the user|you)\b|\bdecisions? (from|by|for) (the user|you)\b|\b(your|user's) (decision|call|approval)\b
+not specified well enough: (\bnot|n't) ((well|fully|clearly) specified|specified (well|fully|clearly))\b|\bunder-?specified\b|\bno ([a-z]+ )?finish line\b
 not one prompt: (\bnot|\bcannot|n't|\bno way)\b[^.;]{0,30}\b(one|a single) prompt\b
 needs MCP: \bMCP\b
 needs a skill: \b(needs?|uses?|used|using|requires?|runs?|ran)\b[^.;]{0,40}(?<!fhc-delegate )\bskills?\b
-needs subagents: \b(needs?|uses?|used|using|requires?|runs?|ran|spawn(s|ed|ing)?)\b[^.;]{0,30}(?<!\bno )\bsub-?agents?\b
-needs the Read or Edit tools: \b(needs?|uses?|used|using|requires?|no)\b[^.;]{0,20}\b(Read|Edit)((/| or | and |, )(the )?(Read|Edit|Write))? tools?\b|\bneeds? (the )?(Read/Edit|Edit/Read)\b
+needs subagents: (?<!\bnot )(?<!n't )(?<!\bno )\b(needs?|uses?|used|using|requires?|runs?|ran|spawn(s|ed|ing)?)\b[^.;]{0,30}(?<!\bno )\bsub-?agents?\b
+needs the Read or Edit tools: \b(needs?|requires?)\b[^.;]{0,20}\b(Read|Edit)((/| or | and |, )(the )?(Read|Edit|Write))? tools?\b|\bneeds? (the )?(Read/Edit|Edit/Read)\b
 needs more than Bash: \bmore than (just |only )?(Bash|a shell)\b|\bBash( alone)? (is not|isn't) enough\b|\b(not|isn't) Bash[- ]only\b
 browser: \bbrowsers?\b
-web lookup: \bweb ?(look-?ups?|search|fetch)|\bneeds? the web\b
-not checkable by running something: (\bnot |n't |\bun)(checkable|verifiable)\b|\b(can ?not|can't|could not|couldn't) be (checked|verified)\b|\b(can ?not|can't|could not|couldn't|no way to) ([a-z]+ ){0,2}(check|verify|test)\b[^.;]{0,30}\bby running\b|\brunning\b[^.;]{0,30}\b(can ?not|can't|won't|does not|doesn't) (check|verify|prove)\b|\bonly (be )?(checked|checkable|verified|verifiable) by (reading|eye|looking)\b|\bnothing to run\b[^.;]{0,30}\b(check|verif)
-user chose: (?<!\bI )(?<!\bwe )\bchose\b|\b(user|you) (named|picked|wanted|requested|said|asked for|(asked|told) (me |us )?to (use|run (it |this )?on)) stock\b|\bstock\b[^.;]{0,20}\b(named|picked|chosen|requested) by (the user|you)\b
+web lookup: \bweb ?(look-?ups?|search|fetch)|\bneeds? (the )?web\b
+not checkable by running something: (\bnot |n't |\bun)(checkable|verifiable)\b|\b(can ?not|can't|could not|couldn't) be (checked|verified)\b|\b(can ?not|can't|could not|couldn't|no way to) ([a-z]+ ){0,2}(check|verify|test)\b[^.;]{0,30}\bby running\b|\brunning\b[^.;]{0,30}\b(can ?not|can't|won't|does not|doesn't) (check|verify|prove)\b|\b(can only be (checked|verified)|only (checkable|verifiable)) by (reading|eye|looking)\b
+user chose: (?<!\bI )(?<!\bwe )\bchose\b|\b(user|you) (named|picked|wanted|requested|said|asked for|(asked|told) (me |us )?to (use|run (it |this )?on)) stock\b(?=\s*($|[.,;)]|for (this|it)\b|here\b))|\bstock\b[^.;]{0,20}\b(named|picked|chosen|requested) by (the user|you)\b
 delegation off or coin flip: \bdelegation (is |was |turned )?off\b|\bcoin[- ]?flip\b
 secrets or credentials: \b(secrets?|credentials?)\b
 Mythos or security panel: \bmythos\b|\bsecurity[- ](review )?panel
-extra review of a high-risk path: \bextra review\b|\b(review(s|ed|ing)?|diff)\b[^.;]{0,40}\bhigh[- ]risk\b|\bhigh[- ]risk\b[^.;]{0,40}\b(review(s|ed|ing)?|diff)\b
+extra review of a high-risk path: \bextra review\b|\b(review(s|ed|ing)?|diff)\b[^.;]{0,40}(?<!\bnothing )(?<!\bnot )(?<!\bno )\bhigh[- ]risk\b|(?<!\bnot )(?<!\bno )\bhigh[- ]risk\b[^.;]{0,40}\b(review(s|ed|ing)?|diff)\b
 the final report: \bfinal report\b
 PR, merge, deploy, release: \bPRs?\b|\bpull requests?\b|\bmerg(e|es|ed|ing)\b|\bdeploy|\breleas(e|es|ed|ing)\b
 push or publish: \bpush(es|ed|ing)?\b|\bpublish(es|ed|ing)?\b

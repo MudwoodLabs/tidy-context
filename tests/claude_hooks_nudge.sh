@@ -176,7 +176,10 @@ for w in "short" "needs this session's context" "one-line fix" "I chose to do it
          "not delegated" "fhc-delegate's arm.sh was not run" "prompt too long" "implants data" "quick review" \
          "a product page fix" "read the memory usage graph" "fixed a memory leak" "wrote it from memory" "read two projects" "stage the files" \
          "high-risk path" "needs to read two files" "edited the tool" "fixed the read tool output" "needs no subagents" "parses the user's input" "I named stock" \
-         "wrote a report" "the prompt was one line" "can't check out the branch" "runs a Bash script" "you asked about the stock page"; do
+         "wrote a report" "the prompt was one line" "can't check out the branch" "runs a Bash script" "you asked about the stock page" \
+         "used the Edit tool" "used the Read tool on nine files" "did not use subagents" "no need for subagents, small job" "reviewed the diff, nothing high-risk" \
+         "not high-risk, small diff" "file name not specified" "model was not specified" "the user asked for stock prices" "the user requested stock levels page" \
+         "small fix, only checked by reading" "nothing to run, checked the docs" "only read their logs" "needs this session's context"; do
   case_ "not accepted: $w" block-why "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
 done
 case_ "browser reason, no browser call -> block-why"      block-why "$W/orig" "$(t < <(U go; AB; TR; WHY "needs the browser"))" false 8
@@ -186,6 +189,9 @@ done
 case_ "browser call in the previous turn only -> block"   block-why "$W/orig" "$(t < <(U one; TOOL mcp__playwright__click; U two; AB; TR; WHY "needs the browser"))" false 8
 case_ "fhc launched this turn, bad reason -> pass"        pass "$W/orig" "$(t < <(U go; C 'cd x && fhc -p "$(cat b)" --model opus'; TR; WHY "$BAD"))" false 8
 case_ "fhc launched in the previous turn only -> block"   block-why "$W/orig" "$(t < <(U one; C 'fhc -p x'; U two; AB; TR; WHY "$BAD"))" false 8
+for w in "needs the user to decide" "the task has no stated finish line" "needs web access"; do
+  case_ "accepted: $w" pass "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
+done
 # one honest reason for every bullet of the skill's "Delegate when" and "Keep in the delegating session" sections:
 # "how the bullet starts|reason". A bullet with no row, or a row with no bullet, fails.
 SKILL="$SUT/../../skills/fhc-delegate/SKILL.md"
