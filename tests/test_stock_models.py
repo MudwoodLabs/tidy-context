@@ -26,10 +26,10 @@ class MatcherTest(unittest.TestCase):
         self.assertEqual(DEFAULT, "sonnet")
         self.assertEqual(entries(""), [])
         self.assertEqual(entries("  ,, "), [])
-        self.assertEqual(entries("Opus, claude-sonnet-5-5  haiku"), ["opus", "claude-sonnet-5-5", "haiku"])
+        self.assertEqual(entries("Opus, claude-sonnet-5-6  haiku"), ["opus", "claude-sonnet-5-6", "haiku"])
 
     def test_family(self):
-        self.assertEqual(family("claude-sonnet-5-5"), "sonnet")
+        self.assertEqual(family("claude-sonnet-5-6"), "sonnet")
         self.assertEqual(family("claude-3-5-sonnet-20241022"), "sonnet")
         self.assertEqual(family("CLAUDE-HAIKU-5-5"), "haiku")
         self.assertIsNone(family("sonnet"))
@@ -39,21 +39,21 @@ class MatcherTest(unittest.TestCase):
     def test_matches(self):
         self.assertTrue(matches("sonnet", "sonnet"))
         self.assertTrue(matches("sonnet", "Sonnet"))
-        self.assertTrue(matches("SONNET", "claude-sonnet-5-5"))
+        self.assertTrue(matches("SONNET", "claude-sonnet-5-6"))
         self.assertTrue(matches("sonnet", "claude-3-5-sonnet-20241022"))
         self.assertTrue(matches("haiku", "claude-haiku-5-5"))
-        self.assertTrue(matches("claude-sonnet-5-5", "claude-sonnet-5-5"))
-        self.assertFalse(matches("claude-sonnet-5-5", "sonnet"))        # a full id matches only that id
-        self.assertFalse(matches("claude-sonnet-5-5", "claude-sonnet-4-5"))
+        self.assertTrue(matches("claude-sonnet-5-6", "claude-sonnet-5-6"))
+        self.assertFalse(matches("claude-sonnet-5-6", "sonnet"))        # a full id matches only that id
+        self.assertFalse(matches("claude-sonnet-5-6", "claude-sonnet-4-5"))
         self.assertFalse(matches("sonnet", "claude-opus-5-5"))
         self.assertFalse(matches("sonnet", "my-sonnet"))
-        self.assertFalse(matches("son", "claude-sonnet-5-5"))
+        self.assertFalse(matches("son", "claude-sonnet-5-6"))
         self.assertFalse(matches("", ""))
 
     def test_is_stock(self):
         unset = {}
         self.assertTrue(is_stock("sonnet", unset))
-        self.assertTrue(is_stock("claude-sonnet-5-5", unset))
+        self.assertTrue(is_stock("claude-sonnet-5-6", unset))
         self.assertFalse(is_stock("haiku", unset))
         self.assertFalse(is_stock("claude-haiku-5-5", unset))
         self.assertFalse(is_stock("opus", unset))
@@ -73,13 +73,13 @@ class MatcherTest(unittest.TestCase):
 
     def test_bracket_suffix(self):
         unset = {}
-        for model in ("sonnet[1m]", "claude-sonnet-5-5[1m]", "Sonnet[1M]"):
+        for model in ("sonnet[1m]", "claude-sonnet-5-6[1m]", "Sonnet[1M]"):
             with self.subTest(model=model):
                 self.assertTrue(is_stock(model, unset))
         for model in ("opus[1m]", "haiku[1m]", "claude-opus-5-5[1m]", "[1m]"):
             with self.subTest(model=model):
                 self.assertFalse(is_stock(model, unset))
-        self.assertTrue(matches("claude-sonnet-5-5", "claude-sonnet-5-5[1m]"))   # a full id, with a suffix
+        self.assertTrue(matches("claude-sonnet-5-6", "claude-sonnet-5-6[1m]"))   # a full id, with a suffix
         self.assertTrue(matches("sonnet[1m]", "sonnet[1m]"))                     # exact entry still matches
         self.assertFalse(matches("sonnet", "sonnet[1m][2m]"))                    # only one suffix comes off
         self.assertFalse(is_stock("sonnet[1m]", {"FHC_STOCK_MODELS": ""}))
@@ -95,7 +95,7 @@ class MatcherTest(unittest.TestCase):
 
     def test_empty_list_routes_nothing(self):
         off = {"FHC_STOCK_MODELS": ""}
-        for model in ("sonnet", "sonnet[1m]", "opusplan", "claude-sonnet-5-5", "haiku", "opus"):
+        for model in ("sonnet", "sonnet[1m]", "opusplan", "claude-sonnet-5-6", "haiku", "opus"):
             self.assertFalse(is_stock(model, off), model)
 
 
@@ -276,9 +276,9 @@ class StockLauncherTest(unittest.TestCase):
         self.assertIn("model haiku", p.stderr)
         p, calls, _ = self.fhc("-p", "task", "--model", "sonnet", "--model", "opus")
         self.assert_fhc_setup(calls[-1])
-        p, calls, _ = self.fhc("-p", "task", "--model", "opus", "--model=claude-sonnet-5-5")
+        p, calls, _ = self.fhc("-p", "task", "--model", "opus", "--model=claude-sonnet-5-6")
         self.assert_stock_setup(calls[-1])
-        self.assertIn("model claude-sonnet-5-5", p.stderr)
+        self.assertIn("model claude-sonnet-5-6", p.stderr)
 
     def test_opus_and_no_model_keep_fhc_setup(self):
         for args in (("--model", "opus"), ()):
@@ -297,7 +297,7 @@ class StockLauncherTest(unittest.TestCase):
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assert_fhc_setup(calls[-1])
                 self.assertNotIn("stock", p.stderr)
-        for model in ("sonnet", "claude-sonnet-5-5"):
+        for model in ("sonnet", "claude-sonnet-5-6"):
             with self.subTest(model=model):
                 p, calls, _ = self.fhc("-p", "task", "--model", model)
                 self.assertEqual(p.returncode, 0, p.stderr)
@@ -361,7 +361,7 @@ class StockLauncherTest(unittest.TestCase):
         return [line for line in p.stderr.splitlines() if line.startswith("fhc: no --model;")]
 
     def test_bracket_suffix_runs_stock(self):
-        for model in ("sonnet[1m]", "claude-sonnet-5-5[1m]", "opusplan"):
+        for model in ("sonnet[1m]", "claude-sonnet-5-6[1m]", "opusplan"):
             with self.subTest(model=model):
                 shutil.rmtree(os.path.join(self.tmp, "cache", "fhc", "runs"), ignore_errors=True)  # one run dir
                 p, calls, run = self.fhc("-p", "task", "--model", model)
@@ -417,7 +417,7 @@ class SubSetupTest(Base):
     def test_row_and_line_have_setup(self):
         for model, env, want in (("haiku", {}, "fhc"), ("haiku", {"FHC_STOCK_MODELS": "haiku"}, "stock"),
                                  ("sonnet", {}, "stock"), ("opus", {}, "fhc"), ("sonnet", {"FHC_STOCK_MODELS": ""}, "fhc"),
-                                 ("claude-sonnet-5-5", {}, "stock")):
+                                 ("claude-sonnet-5-6", {}, "stock")):
             with self.subTest(model=model, env=env):
                 p = self.sub("--model", model, "t", **env)
                 self.assertEqual(p.returncode, 0, p.stderr)
