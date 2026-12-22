@@ -2,8 +2,8 @@
 # Offline tests for fhc-nudge-counter.sh + fhc-nudge-stop.sh (in $SUT_DIR, default the parent dir).
 # HOME is a fake dir under the temp dir, so the default-on scope (everything under $HOME) does not cover the test
 # dirs and only the two lists guard them. Each case drives the COUNTER N times (default 5) with Bash calls in a cwd,
-# then the STOP hook with a synthetic transcript, and checks block/pass, the reason kind, and that "turn" was reset
-# to 0. Exit status = number of failures; a run that executes too few cases fails.
+# then the STOP hook with a synthetic transcript, and checks block/pass, the reason kind, and that "turn" and "launched"
+# were reset to 0. Exit status = number of failures; a run that executes too few cases fails.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SUT="${SUT_DIR:-$(dirname "$HERE")}"
@@ -55,15 +55,15 @@ case_() {
       | FHC_NUDGE_STATE_DIR="$sd" "$STOP")"
   if [ -z "$out" ]; then got=pass
   elif jq -e '.decision=="block" and (.reason|test("last message you posted"))' <<<"$out" >/dev/null; then got=block-posted
-  elif jq -e '.decision=="block" and (.reason|test("Name which of the skill.s checks the work failed, or hand the remaining delegable part to fhc"))' <<<"$out" >/dev/null; then got=block-why
+  elif jq -e '.decision=="block" and (.reason|test("\\(\"why: "))' <<<"$out" >/dev/null; then got=block-why
   elif jq -e '.decision=="block"' <<<"$out" >/dev/null; then got=block-text
   else got="other:$out"; fi
   st="$(cat "$sd/sess/state" 2>/dev/null || echo none)"
-  # after a Stop in a guarded session, turn must be 0; unguarded sessions must have no state
+  # after a Stop in a guarded session, turn and launched must be 0; unguarded sessions must have no state
   local stok=1
   if [ "$nost" = 1 ]; then [ "$st" = none ] && [ ! -e "$sd/sess" ] || stok=0; [ "$exp" = unguarded ] && [ "$got" = pass ] && got=unguarded
   else case "$exp" in unguarded) [ "$st" = none ] || stok=0; [ "$got" = pass ] && got=unguarded ;;
-                      *) [ "${st##* }" = 0 ] || stok=0 ;; esac; fi
+                      *) [[ "$st" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ 0\ 0$ ]] || stok=0 ;; esac; fi
   if [ "$got" = "$exp" ] && [ "$stok" = 1 ]; then pass=$((pass+1)); printf 'PASS %-62s %s\n' "$name" "$got"
   else fail=$((fail+1)); printf 'FAIL %-62s expected=%s got=%s state=[%s]\n' "$name" "$exp" "$got" "$st"; fi
 }
@@ -147,6 +147,10 @@ case_ "posted without marker still wins -> block-posted"  block-posted "$W/orig"
 case_ "no marker at 8 calls still -> block-text"          block-text "$W/orig" "$NOM" false 8
 case_ "only a Ran on: fhc line -> pass"                   pass "$W/orig" "$(t < <(U go; AB; TR; AT "Ran on: fhc (mode fhc) · opus"))" false 8
 case_ "stock line without why: -> pass"                   pass "$W/orig" "$(t < <(U go; AB; TR; AT "Ran on: stock (mode fhc) · opus"))" false 8
+case_ "earlier stock line, final fhc line -> pass"        pass "$W/orig" "$(t < <(U go; WHY "$BAD"; AB; TR; AT $'Done.\nRan on: fhc (mode fhc) · opus'))" false 8
+case_ "stock line quoted above the final fhc line -> pass" pass "$W/orig" "$(t < <(U go; AB; TR; AT "The old report said:"$'\n'"Ran on: stock · opus · why: $BAD"$'\n\n'"**Ran on:** fhc (mode fhc) · opus"))" false 8
+case_ "final fhc line in last_assistant_message -> pass"  pass "$W/orig" "$(t < <(U go; WHY "$BAD"; AB; TR))" false 8 "Ran on: fhc (mode fhc) · opus"
+case_ "earlier fhc line, final stock line -> block-why"   block-why "$W/orig" "$(t < <(U go; AT "Ran on: fhc (mode fhc) · opus"; AB; TR; WHY "$BAD"))" false 8
 case_ "last stock line decides: bad then good -> pass"    pass "$W/orig" "$(t < <(U go; WHY "$BAD"; AB; TR; WHY "needs MCP"))" false 8
 case_ "last stock line decides: good then bad -> block"   block-why "$W/orig" "$(t < <(U go; WHY "needs MCP"; AB; TR; WHY "$BAD"))" false 8
 case_ "good line only inside a Bash command -> block"     block-why "$W/orig" "$(t < <(U go; WHY "$BAD"; C $'cat >brief <<E\nRan on: stock · x · why: needs MCP\nE'; TR))" false 8
@@ -158,12 +162,21 @@ for w in "needs a decision from the user" "your call" "needs MCP" "needs a skill
          "review of the delegate's diff" "re-ran the worker's tests" "plants after the hand-off" \
          "git push only" "pushed the fix to the branch" "publish to the store" "published the package" "prod check" "a production delete" \
          "writes to the staging database" "needs the sandbox host" "the A/B run the user approved" "waits for approval" \
-         "needs a cross-project read" "memory writes" "writes memory and a handoff" "saved two memories" "NEEDS mcp" "needs the browser and MCP" "it can’t be checked"; do
+         "needs a cross-project read" "memory writes" "writes memory and a handoff" "saved two memories" "NEEDS mcp" "needs the browser and MCP" "it can’t be checked" \
+         "not specified well enough" "the task isn't specified well enough" "underspecified" "not one prompt" "can't be written as one prompt" \
+         "needs subagents" "needs a panel of sub-agents" "needs the Read or Edit tools" "needs the Edit tool" "needs Read/Edit" "needs more than Bash" \
+         "Bash is not enough" "extra review of a high-risk path" "read the high-risk diff" "the final report" "writing the final report" \
+         "can't check it by running something" "cannot be verified by running anything" "no way to check it by running something" \
+         "can only be checked by reading" "not verifiable" "isn't checkable" "running something can't check it" "can’t check this by running something" \
+         "the user named stock" "you asked for stock" "the user asked for stock" "you told me to use stock" "stock was named by the user" \
+         "needs your input" "needs user input" "waiting for your answer" "requires a decision from you"; do
   case_ "accepted: $w" pass "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
 done
 for w in "short" "needs this session's context" "one-line fix" "I chose to do it here" "no fhc-delegate skill loaded" "my decision" \
          "not delegated" "fhc-delegate's arm.sh was not run" "prompt too long" "implants data" "quick review" \
-         "a product page fix" "read the memory usage graph" "fixed a memory leak" "wrote it from memory" "read two projects" "stage the files"; do
+         "a product page fix" "read the memory usage graph" "fixed a memory leak" "wrote it from memory" "read two projects" "stage the files" \
+         "high-risk path" "needs to read two files" "edited the tool" "fixed the read tool output" "needs no subagents" "parses the user's input" "I named stock" \
+         "wrote a report" "the prompt was one line" "can't check out the branch" "runs a Bash script" "you asked about the stock page"; do
   case_ "not accepted: $w" block-why "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
 done
 case_ "browser reason, no browser call -> block-why"      block-why "$W/orig" "$(t < <(U go; AB; TR; WHY "needs the browser"))" false 8
@@ -173,6 +186,50 @@ done
 case_ "browser call in the previous turn only -> block"   block-why "$W/orig" "$(t < <(U one; TOOL mcp__playwright__click; U two; AB; TR; WHY "needs the browser"))" false 8
 case_ "fhc launched this turn, bad reason -> pass"        pass "$W/orig" "$(t < <(U go; C 'cd x && fhc -p "$(cat b)" --model opus'; TR; WHY "$BAD"))" false 8
 case_ "fhc launched in the previous turn only -> block"   block-why "$W/orig" "$(t < <(U one; C 'fhc -p x'; U two; AB; TR; WHY "$BAD"))" false 8
+# one honest reason for every bullet of the skill's "Delegate when" and "Keep in the delegating session" sections:
+# "how the bullet starts|reason". A bullet with no row, or a row with no bullet, fails.
+SKILL="$SUT/../../skills/fhc-delegate/SKILL.md"
+BULLETS="The task is specified well enough|not specified well enough to be one prompt
+The task is specified well enough|there is no way to write it as one prompt
+Bash is enough|needs more than Bash
+Bash is enough|needs a skill
+Bash is enough|needs MCP
+Bash is enough|needs a web search
+Bash is enough|needs subagents
+Bash is enough|needs the Read or Edit tools
+The result can be checked afterwards|can't check it by running something
+Anything needing a decision|needs a decision from the user
+Anything needing a decision|needs a web lookup
+Anything needing a decision|needs a cross-project read
+Security-review panels|a security-review panel
+Security-review panels|a Mythos run
+The extra review of high-risk-path work|the extra review of a high-risk path
+Merging, deploys, PRs|merging the PR
+Merging, deploys, PRs|a deploy
+Merging, deploys, PRs|memory writes
+Merging, deploys, PRs|the final report"
+bullets="$(awk '/^## /{on = /^## (Delegate when ALL of these hold|Keep in the delegating session)$/} on && sub(/^- /, "")' "$SKILL")"
+nb="$(grep -c . <<<"$bullets")"
+chk() { n=$((n+1)); if [ "$2" = "$3" ]; then pass=$((pass+1)); printf 'PASS %s\n' "$1"; else fail=$((fail+1)); printf 'FAIL %s: expected [%s] got [%s]\n' "$1" "$2" "$3"; fi; }
+chk "the skill's two sections have bullets (7 or more)" yes "$([ "$nb" -ge 7 ] && echo yes || echo "$nb")"
+while IFS= read -r b; do
+  m=0; while IFS='|' read -r head _; do [[ "$b" == "$head"* ]] && m=1; done <<<"$BULLETS"
+  chk "skill bullet has a reason here: ${b:0:40}" 1 "$m"
+done <<<"$bullets"
+while IFS='|' read -r head w; do
+  chk "one skill bullet starts: $head" 1 "$(cut -c "1-${#head}" <<<"$bullets" | grep -cxF -- "$head")"
+  case_ "skill bullet reason: $w" pass "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
+done <<<"$BULLETS"
+# the block text: true (it saw no known reason; not "this is not one of the checks"), says what to do, and every name it lists works
+sd="$W/text"; mkdir -p "$sd/sess"; echo "8 8 0 8 0" >"$sd/sess/state"
+msg="$(jq -nc --arg c "$W/orig" --arg t "$WB" '{session_id:"sess",cwd:$c,transcript_path:$t}' | FHC_NUDGE_STATE_DIR="$sd" "$STOP" | jq -r .reason)"
+chk "block text does not judge the reason" "0" "$(grep -cE 'is not one of|without launching' <<<"$msg")"
+chk "block text: what was seen, and what to do" "4" "$(grep -oE 'recognised no known reason|hand it to fhc now|say which of the fhc-delegate skill.s checks the work failed|the next stop is not blocked' <<<"$msg" | wc -l)"
+names="$(sed -nE 's/.*Known reasons: ([^.]*)\. .*/\1/p' <<<"$msg" | sed 's/; /\n/g')"
+chk "block text lists the known reasons (20 or more)" yes "$([ "$(grep -c . <<<"$names")" -ge 20 ] && echo yes || echo "[$names]")"
+while IFS= read -r w; do
+  [ "$w" = browser ] || case_ "listed reason works as written: $w" pass "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
+done <<<"$names"
 # mode, from arm.sh --show: stock never blocks, no valid mode fails open
 FHC_DELEGATE_MODE=stock case_ "mode stock (env) -> pass"  pass "$W/orig" "$WB" false 8
 FHC_DELEGATE_MODE=random case_ "mode random -> block-why" block-why "$W/orig" "$WB" false 8
@@ -188,16 +245,18 @@ mkdir -p "$W/bin"; printf '#!/bin/sh\nexit 2\n' >"$W/bin/awk"; chmod +x "$W/bin/
 PATH="$W/bin:$PATH" case_ "launch detection cannot run -> pass" pass "$W/orig" "$(t < <(U go; C 'pgrep fhc'; TR; WHY "$BAD"))" false 8
 
 # ---- launch detection, seen by both hooks ----
-# launch_case EXPECT(launch|mention) COMMAND: one counter call on state "5 5 0 5" (a launch zeroes "since" only), and a Stop on a
-# turn whose transcript holds that command and a bad reason.
+# launch_case EXPECT(launch|mention|unsure) COMMAND: one counter call on state "5 5 0 5" (a launch zeroes "since" and sets
+# "launched" to 1; "cannot tell" counts the call like any other and sets it to 2), and a Stop on a turn whose transcript holds that command and a bad reason.
+nest() { local s='fhc -p x' i; for ((i=0;i<$1;i++)); do s="eval $s"; done; echo "$s"; }   # $1 levels of eval
 launch_case() {
   local sd="$W/l$n" st want; n=$((n+1))
   mkdir -p "$sd/sess"; echo "5 5 0 5" >"$sd/sess/state"
   jq -nc --arg c "$W/orig" --arg k "$2" '{session_id:"sess",cwd:$c,tool_name:"Bash",tool_input:{command:$k}}' | FHC_NUDGE_STATE_DIR="$sd" "$COUNTER" >/dev/null
-  st="$(cat "$sd/sess/state")"; [ "$1" = launch ] && want="5 0 0 5" || want="6 6 0 6"
+  st="$(cat "$sd/sess/state")"
+  case "$1" in launch) want="5 0 0 5 1";; mention) want="6 6 0 6 0";; *) want="6 6 0 6 2";; esac
   if [ "$st" = "$want" ]; then pass=$((pass+1)); printf 'PASS counter %s: %q\n' "$1" "$2"
   else fail=$((fail+1)); printf 'FAIL counter %s: %q state=[%s]\n' "$1" "$2" "$st"; fi
-  case_ "stop $1: $(tr '\n' ' ' <<<"${2:0:45}")" "$([ "$1" = launch ] && echo pass || echo block-why)" "$W/orig" "$(t < <(U go; C "$2"; TR; WHY "$BAD"))" false 8
+  case_ "stop $1: $(tr '\n' ' ' <<<"${2:0:45}")" "$([ "$1" = mention ] && echo block-why || echo pass)" "$W/orig" "$(t < <(U go; C "$2"; TR; WHY "$BAD"))" false 8
 }
 # shellcheck disable=SC2016,SC2088  # the commands are literal text
 for c in 'fhc -p x' 'fhc --model opus --print "a b"' 'fhc "a; b | c" -p' 'fhc-sub --model haiku "task"' 'echo task | fhc-sub' \
@@ -205,20 +264,62 @@ for c in 'fhc -p x' 'fhc --model opus --print "a b"' 'fhc "a; b | c" -p' 'fhc-su
          'env -u A -u B C=1 fhc -p x' 'VAR= fhc -p x' 'FHC_STOCK_MODELS= A="b c" timeout 1200 fhc -p x' 'nohup fhc -p x >o 2>&1 &' \
          'setsid nohup fhc -p x' 'timeout -k 10 5m fhc -p x' 'timeout --signal=TERM 60 fhc -p x' '(cd X && fhc -p x)' 'r="$(fhc -p x)"' \
          "bash -c 'cd X && fhc -p x'" 'for i in 1 2; do fhc -p $i; done' 'if true; then fhc -p x; fi' $'fhc --model opus \\\n  -p x' \
-         $'cat >b <<\'E\'\ndon\'t stop\nE\nfhc -p "$(cat b)"' $'p="$(cat <<\'E\'\nit\'s (a\nE\n)"; fhc -p "$p"' $'# a note, don\'t\nfhc -p x'; do
+         $'cat >b <<\'E\'\ndon\'t stop\nE\nfhc -p "$(cat b)"' $'p="$(cat <<\'E\'\nit\'s (a\nE\n)"; fhc -p "$p"' $'# a note, don\'t\nfhc -p x' \
+         "p=\$'it\\'s'; fhc -p x" "bash -c \$'cd x\\nfhc -p y'" 'p=$"a"; fhc -p x' $'cat >b <<\'E O\'\nit\'s\nE O\nfhc -p x' $'cat >b <<$\'E\'\nit\'s\nE\nfhc -p x' \
+         '$(fhc -p x)' '"$(fhc -p x)"' 'eval "$(fhc -p x)"' $'bash <<E\nfhc -p x\nE' $'cd x && env A=1 bash -s >o <<-\'E F\'\n\tcd y\n\tfhc -p x\n\tE F\nls' \
+         $'bash -euo pipefail <<E | tee o\nfhc -p x\nE' "bash -euo pipefail -c 'fhc -p x'" "bash -cx 'fhc -p x'" 'command -v fhc && fhc -p x' 'command fhc -p x' 'command -p fhc -p x' \
+         'fhc --model opus -p<b' 'coproc fhc -p x' "$(nest 10)"; do
   launch_case launch "$c"
 done
 # shellcheck disable=SC2016
 for c in "pgrep -f 'x|fhc|y'" "pgrep -af 'fhc -p'" 'pgrep -f "a;fhc -p b"' 'fhc-audit --days 7' 'fhc --help' 'fhc --help -p' 'fhc-sub --help' 'fhc-update --links' \
          'fhc --wait' 'which fhc' 'which fhc; mkdir -p x' 'fhc --version | grep -p x' 'grep -r "fhc -p" .' 'cat fhc -p' "echo 'run; fhc -p x'" 'ls # fhc -p x' \
-         $'cat >b <<\'E\'\nfhc -p x\nE' $'cat >b <<-E\n\tfhc -p x\n\tE\nls' 'git log --grep "$(echo fhc -p)"' 'ls /opt/fhc/ -p' "bash -c 'echo fhc -p'"; do
+         $'cat >b <<\'E\'\nfhc -p x\nE' $'cat >b <<-E\n\tfhc -p x\n\tE\nls' 'git log --grep "$(echo fhc -p)"' 'ls /opt/fhc/ -p' "bash -c 'echo fhc -p'" \
+         "echo \$'a\\'; fhc -p b'" $'cat >b <<\'E O\'\nfhc -p x\nE O\nls' $'cat >b <<"E O"\nfhc -p x\nE O\nls' $'cat >b <<$\'E\'\nfhc -p x\nE\nls' $'cat >b <<$\'E O\'\nfhc -p x\nE O\nls' \
+         $'cat >b <<E\n\tE\nfhc -p x\nE' $'bash run.sh <<E\nfhc -p x\nE' $'bash <<E\necho "fhc -p x"\nE' $'bash <<E\nls\nE\ncat <<F\nfhc -p x\nF' "bash run.sh -c 'fhc -p x'" \
+         'command -v fhc -p' 'command -V fhc -p x' 'command -pv fhc -p x'; do
   launch_case mention "$c"
 done
+launch_case unsure "$(nest 11)"
+launch_case unsure "$(nest 40)"
+# what the comment in fhc-scope.sh says is not seen; a case that starts to be seen belongs in the list above, and out of the comment
+# shellcheck disable=SC2016
+for c in 'F=fhc; $F -p x' "ssh host 'fhc -p x'" 'echo x | xargs fhc -p' $'cat <<E | bash\nfhc -p x\nE' "bash <<<'fhc -p x'" $'cat <<E\n$(fhc -p x)\nE' 'f""hc -p x'; do
+  launch_case mention "$c"
+done
+
+# ---- "launched since the last Stop": the counter sees what a transcript cut at the last user message hides ----
+# run CWD COMMAND: one counter call on state dir $sd. stop TRANSCRIPT [ACTIVE]: one Stop there -> "why", "pass" or "other"
+run() { jq -nc --arg c "$1" --arg k "$2" '{session_id:"sess",cwd:$c,tool_name:"Bash",tool_input:{command:$k}}' | FHC_NUDGE_STATE_DIR="$sd" "$COUNTER" >/dev/null; }
+ls8() { local i; for i in 1 2 3 4 5 6 7 8; do run "$W/orig" ls; done; }
+stop() { local o; o="$(jq -nc --arg c "$W/orig" --arg t "$1" --argjson a "${2:-false}" '{session_id:"sess",cwd:$c,transcript_path:$t,stop_hook_active:$a}' | FHC_NUDGE_STATE_DIR="$sd" "$STOP")"
+  case "$o" in "") echo pass;; *'(\"why: '*) echo why;; *) echo other;; esac; }
+state() { cat "$sd/sess/state"; }
+new() { sd="$W/seq$n"; mkdir -p "$sd/sess"; [ -z "${1:-}" ] || echo "$1" >"$sd/sess/state"; }
+MID=$(t < <(U go; C 'fhc -p x'; TR; U "one more thing"; AB; TR; WHY "$BAD"))
+new; run "$W/orig" 'fhc -p x'; ls8
+chk "launch, then a mid-turn message -> pass"                "8 8 0 8 1 pass" "$(state) $(stop "$MID")"
+chk "  the Stop resets turn and launched"                    "8 8 0 0 0" "$(state)"
+ls8; chk "  next turn, no launch -> block"                   why "$(stop "$WB")"
+new; run "$W/orig" 'fhc -p x'; ls8; stop "$MID" true >/dev/null
+chk "a Stop with stop_hook_active resets launched too"       "8 8 0 0 0" "$(state)"
+new "0 0 0 0"; ls8; chk "4-field state, no launch -> block"  "8 8 0 8 0 why" "$(state) $(stop "$MID")"
+new "8 8 0 8"; chk "4-field state read by the Stop -> block" why "$(stop "$MID")"
+new "0 0 0 0"; run "$W/orig" 'fhc -p x'; ls8; chk "4-field state, launch -> pass" "8 8 0 8 1 pass" "$(state) $(stop "$MID")"
+new "3 3 0"; ls8; chk "3-field state, no launch -> block"    "11 11 0 8 0 why" "$(state) $(stop "$MID")"
+new "3 3 0"; run "$W/orig" 'fhc -p x'; ls8; chk "3-field state, launch -> pass" "11 8 0 8 1 pass" "$(state) $(stop "$MID")"
+new "1 1 0 1 x"; run "$W/orig" ls; chk "broken field 5: the state starts again" "1 1 0 1 0" "$(state)"
+new; ls8; run "$W/orig" "$(nest 12)"; chk "cannot tell, then a mid-turn message -> no reset, no block" "9 9 0 9 2 pass" "$(state) $(stop "$MID")"
+new; run "$W/orig" "$(nest 12)"; run "$W/orig" 'fhc -p x'; run "$W/orig" "$(nest 12)"; chk "cannot tell does not replace a launch" "2 1 0 2 1" "$(state)"
+new "0 0 0 0 0"; run "$W/plain" 'fhc -p x'; run "$W/plain" ls; ls8
+chk "launch from a directory out of scope -> pass"           "8 8 0 8 1 pass" "$(state) $(stop "$MID")"
+new; run "$W/plain" 'fhc -p x'; chk "out of scope, no state file yet -> none created" none "$(state 2>/dev/null || echo none)"
+new; ls8; chk "launch only in the transcript (a failed command) -> pass" "8 8 0 8 0 pass" "$(state) $(stop "$(t < <(U go; C 'fhc -p x'; TR; AB; TR; WHY "$BAD"))")"
 # the skill alone neither resets nor counts
 sd="$W/skill"; mkdir -p "$sd/sess"; echo "5 5 0 5" >"$sd/sess/state"; n=$((n+1))
 jq -nc --arg c "$W/orig" '{session_id:"sess",cwd:$c,tool_name:"Skill",tool_input:{skill:"fhc-delegate"}}' | FHC_NUDGE_STATE_DIR="$sd" "$COUNTER" >/dev/null
 if [ "$(cat "$sd/sess/state")" = "5 5 0 5" ]; then pass=$((pass+1)); echo "PASS counter: loading the skill leaves the state alone"
 else fail=$((fail+1)); echo "FAIL counter: loading the skill changed the state to [$(cat "$sd/sess/state")]"; fi
 echo "---- $pass passed, $fail failed, $n cases"
-[ "$n" -ge 200 ] || { echo "FAIL: only $n cases ran"; exit 99; }
+[ "$n" -ge 400 ] || { echo "FAIL: only $n cases ran"; exit 99; }
 exit "$fail"

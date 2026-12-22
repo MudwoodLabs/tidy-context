@@ -20,7 +20,7 @@ class CheckPrivateTest(unittest.TestCase):
         p = os.path.join(self.dir, "msg.txt")
         with open(p, "w") as f:
             f.write(text)
-        return subprocess.run([sys.executable, TOOL, "--file", p, "pr-body", *extra], env=env or self.env,
+        return subprocess.run([sys.executable, TOOL, "--file", p, "--name", "pr-body", *extra], env=env or self.env,
                               capture_output=True, text=True)
 
     def assertHit(self, text, kind):
@@ -76,6 +76,55 @@ class CheckPrivateTest(unittest.TestCase):
         with open(os.path.join(self.dir, ".config", "tidy-context", "private-patterns"), "w") as f:
             f.write("Acmeperson\n")
         self.assertEqual(self.check("hi Acmeperson", env=env).returncode, 1)   # file used when no env
+
+    def files(self, *texts):
+        out = []
+        for i, t in enumerate(texts):
+            out.append(os.path.join(self.dir, "f%d.txt" % i))
+            with open(out[-1], "w") as f:
+                f.write(t)
+        return out
+
+    def run_tool(self, *args):
+        return subprocess.run([sys.executable, TOOL, *args], env=self.env, capture_output=True, text=True)
+
+    def test_every_file_given_is_scanned_and_named(self):
+        paths = self.files("clean\n", "clean too\nand more\n", "fine\nAcmeperson here\n")   # the hit is in the last one
+        r = self.run_tool("--file", *paths)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.strip(), paths[2] + ":2: private list entry 1")
+        for p, n in zip(paths, (1, 2, 2)):
+            self.assertIn("%d lines of %s" % (n, p), r.stderr)
+        r = self.run_tool("--file", *paths[:2])
+        self.assertEqual(r.returncode, 0)
+        self.assertIn(paths[1], r.stderr)
+
+    def test_a_file_that_cannot_be_read_is_not_clean(self):
+        paths = self.files("clean\n") + [os.path.join(self.dir, "commit message")]   # e.g. the old PATH NAME usage
+        r = self.run_tool("--file", *paths)
+        self.assertEqual(r.returncode, 2)
+        self.assertNotIn("0 hits", r.stderr)
+        r = self.run_tool("--file", *self.files("a\n", "b\n"), "--name", "x")          # one label, two files
+        self.assertEqual(r.returncode, 2)
+
+    def test_help_shows_the_documented_usage(self):
+        r = self.run_tool("--help")
+        self.assertEqual(r.returncode, 0)
+        for usage in ("--file PATH [PATH ...]", "--file PATH --name NAME", "--diff BASE HEAD", "--staged", "--tree"):
+            self.assertIn("  check-private.py " + usage, r.stdout)
+
+    def test_repo_callers_use_the_label_option(self):
+        """The commit-msg hook and the workflow label their file; the hook is run, the workflow lines are read."""
+        msg = self.files("on box-7\n")[0]
+        r = subprocess.run(["bash", os.path.join(REPO, "githooks", "commit-msg"), msg], cwd=REPO, env=self.env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("commit message:1: private list entry 2", r.stdout)
+        with open(os.path.join(REPO, ".github", "workflows", "privacy.yml")) as f:
+            calls = [l for l in f if "check-private.py" in l and "--file" in l]
+        self.assertEqual(len(calls), 2)
+        for l in calls:
+            self.assertRegex(l, r'--file "[^"]+" --name "[^"]+"')
 
     def test_diff_scans_added_lines_and_commit_messages(self):
         g = os.path.join(self.dir, "g")

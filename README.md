@@ -48,8 +48,12 @@ and a weekly audit. `FHC_NO_CLAUDE_HOOKS=1 fhc-update --links` skips this step.
 |---|---|
 | `fhc-delegate-guard.sh` (PreToolUse, Bash) | refuses a test run (pytest, npm test, vitest, ...) and says to hand it to fhc; `FHC_ARM=stock CMD` runs it anyway |
 | `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`). Only a command that launches fhc (`fhc ... -p` or `fhc-sub`) restarts the count; a quoted mention, `fhc --help` or loading the skill does not |
-| `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one, or made 8 or more (`FHC_NUDGE_WHY_MIN`) without launching fhc and its last `Ran on: stock` line gives a `why:` that names none of the accepted reasons (list at the top of the script; "browser" needs a browser tool call in the turn). The last rule is off when the mode is `stock` |
+| `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one, or made 8 or more (`FHC_NUDGE_WHY_MIN`) with no fhc launch seen and its last `Ran on:` line says stock with a `why:` in which it recognises none of the known reasons (list at the top of the script; "browser" needs a browser tool call in the turn). The last rule is off when the mode is `stock` |
 | `fhc-delegate-reminder.sh` (SessionStart) | one line of context: delegable work goes through the skill |
+
+**The hooks need bash 4 or newer, `flock` and `jq`.** macOS ships bash 3.2 and no `flock`; with macOS's own bash the counter
+and the Stop hook do nothing, silently. The guard and the reminder do not use `flock` and also ran under bash 3.2 (tried on
+Linux; not tried on a Mac). To use all four there, install the three and put the new bash first on the `PATH` Claude Code gets.
 
 **Scope is on by default**: every directory under your home folder, except prefixes in
 `~/.config/fhc-delegate/exempt-paths` (created with `~/.claude`, `~/.config`, `~/.cache`, `~/.local`, `/tmp`).
@@ -511,7 +515,7 @@ the FreeHand setup.
 | Model | Work | Runs per setup | fhc | stock | fhc cost vs stock |
 |---|---|---|---|---|---|
 | Fable 5.2 | review of 20 commits that introduced a real bug | 20 | 16 found, 3 partly | 16 found, 3 partly | 31% less (with 4 commits with no known defect) |
-| Fable 5.2 | review, planted defects | 15 / 13 | 39/39 caught | 37/37 caught | 29% less (13 matched runs) |
+| Fable 5.2 | review, planted defects | 15 / 13 | 39/39 caught, of the defects that could be graded | 37/37 caught, of the defects that could be graded | 29% less (13 matched runs) |
 | Fable 5.1 | review, planted defects | 15 | 42/42 caught | 42/42 caught | 34% less |
 | Opus 5.6 | two multi-file coding tasks | 40 | 40 passed | 40 passed | 44% less (with a 3-run control task) |
 | Opus 5.5 | two multi-file coding tasks | 40 | 23 passed | 24 passed | 52% less (with a control task) |
@@ -532,7 +536,7 @@ What this supports:
 
 Read the table with these limits:
 
-- "No difference detected" is not "equal". With 20 to 100 runs per setup, a gap of a few bugs or tasks can go unseen.
+- "No difference detected" is not "equal". With 13 to 100 runs per setup, a gap of a few bugs or tasks can go unseen.
 - The pooled Haiku and Sonnet rows mix tasks of very different difficulty; the p-values (Fisher exact, two-sided) are
   descriptive. One Sonnet stock cell is corrected from 18 to 20 of 20: an audit found stale bytecode in the grading.
   In two of the five tasks (one of them written later) the audit also found the deciding check ambiguous.
@@ -541,8 +545,11 @@ Read the table with these limits:
   says nothing about which setup is better.
 - The 5.6 runs used a newer Claude Code than the 5.5 runs (2.1.354 against 2.1.310), so 5.5 against 5.6 is
   not a controlled comparison.
-- In the planted-defect reviews nearly everything was caught, so those rows compare cost, not quality. Two stock runs
-  on Fable 5.2 hit the time limit and are left out.
+- The planted-defect reviews used commits in a private Python codebase with known defects planted in them, in rounds of
+  5, 4 and 5 defects, 3 runs each: 42 per setup. A defect counts as caught only if the review names the file or function
+  and the actual fault. On Fable 5.2 not all 42 could be graded: one fhc review had only a closing note, and two stock
+  runs hit the time limit and left no result. Every defect that could be graded was caught, so those rows compare cost,
+  not quality.
 
 #### The harder Fable 5.2 review test (2026-12-21)
 

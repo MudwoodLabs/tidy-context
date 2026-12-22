@@ -52,7 +52,7 @@ End the reply for every task that went through "Choose the arm" with one marker 
 
 - The user named stock for this task: `Ran on: stock (mode user) · <thread model> · why: user chose`.
 
-Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell delegation turned off, a task that could not be delegated, and (in `random` mode only) a coin flip apart. The `why:` must name the failed check. A short read or status turn needs no more than its reason, but on a turn with 8 or more hands-on calls and no fhc launch the Stop hook questions any reason that names none of the checks.
+Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell delegation turned off, a task that could not be delegated, and (in `random` mode only) a coin flip apart. The `why:` must name the failed check. A short read or status turn needs no more than its reason, but on a turn with 8 or more hands-on calls and no fhc launch the Stop hook questions a reason in which it recognises none of the checks (it looks for known wording and lists it).
 
 Use the mode exactly as `arm.sh` printed it, or `user` when the user named the arm. Never write a cost you did not read from a result. The marker is separate from the log line; write both.
 
