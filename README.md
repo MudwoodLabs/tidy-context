@@ -8,8 +8,8 @@ a `[harness]` meter line after every tool call, no automatic compaction, long ou
 and a status line. Optional: FreeHand's editable transcript (`--transcript`, through a local proxy), a finish
 check that sends the model back to work when it fails (`--done`), and handoff to a fresh context (headless). It is **not** FreeHand: it is Claude Code, so it runs on whatever
 Claude Code is signed in with, including a Claude subscription, and keeps Claude Code's permission prompts.
-With `--model sonnet`, fhc runs stock Claude Code instead (see
-[Use in any project](#use-in-any-project); `FHC_STOCK_MODELS=` turns that off).
+Every model runs this setup by default; `FHC_STOCK_MODELS` names models that should run stock Claude Code instead (see
+[Use in any project](#use-in-any-project)).
 
 ## Install (once per machine)
 
@@ -47,9 +47,13 @@ and a weekly audit. `FHC_NO_CLAUDE_HOOKS=1 fhc-update --links` skips this step.
 | Hook (event) | What it does in a directory in scope |
 |---|---|
 | `fhc-delegate-guard.sh` (PreToolUse, Bash) | refuses a test run (pytest, npm test, vitest, ...) and says to hand it to fhc; `FHC_ARM=stock CMD` runs it anyway |
-| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`) |
-| `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one |
+| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`). Only a command that launches fhc (`fhc ... -p` or `fhc-sub`) restarts the count; a quoted mention, `fhc --help` or loading the skill does not |
+| `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one, or made 8 or more (`FHC_NUDGE_WHY_MIN`) with no fhc launch seen and its last `Ran on:` line says stock with a `why:` in which it recognises none of the known reasons (list at the top of the script; "browser" needs a browser tool call in the turn). The last rule is off when the mode is `stock` |
 | `fhc-delegate-reminder.sh` (SessionStart) | one line of context: delegable work goes through the skill |
+
+**The hooks need bash 4 or newer, `flock` and `jq`.** macOS ships bash 3.2 and no `flock`; with macOS's own bash the counter
+and the Stop hook do nothing, silently. The guard and the reminder do not use `flock` and also ran under bash 3.2 (tried on
+Linux; not tried on a Mac). To use all four there, install the three and put the new bash first on the `PATH` Claude Code gets.
 
 **Scope is on by default**: every directory under your home folder, except prefixes in
 `~/.config/fhc-delegate/exempt-paths` (created with `~/.claude`, `~/.config`, `~/.cache`, `~/.local`, `/tmp`).
@@ -104,12 +108,14 @@ first version that knows Opus 5.6 and Sonnet 5.6. Bedrock ids (`anthropic.claude
 not rewritten, and only an explicit `--model` is swapped, not `--fallback-model`, a model from settings,
 `ANTHROPIC_MODEL` or `/model`. `fhc-sub --model` swaps the same way.
 
-**Sonnet runs stock Claude Code by default.** With `--model sonnet` (also `sonnet[1m]`, a `claude-sonnet-*` id
-with or without a `[1m]` suffix, or `opusplan`, which runs Sonnet outside plan mode) fhc runs Claude Code with its own system prompt and tools instead of the FreeHand setup, and says so in one line on stderr. It keeps
-your `--settings`, the status line, the session-id hook, undo snapshots (with `FHC_SNAPSHOT=1`), the MCP stripping,
-`--done` and the headless handoff (their paragraphs go in with `--append-system-prompt`); `--transcript`,
-`--delegate` and `--see` are ignored with a note. The list is `FHC_STOCK_MODELS` (default `"sonnet"`); set
-`FHC_STOCK_MODELS=` (empty) to run every model in the FreeHand setup. Haiku and Opus use the FreeHand setup.
+**Every model runs the FreeHand setup by default, Sonnet included.** To run some models as stock Claude Code instead,
+list them in `FHC_STOCK_MODELS` (default: none). `FHC_STOCK_MODELS=sonnet`, the default until 2026-12-22, covers
+`--model sonnet`, `sonnet[1m]`, a `claude-sonnet-*` id with or without a `[1m]` suffix, and `opusplan` (which runs
+Sonnet outside plan mode). For a listed model fhc runs Claude Code with its own system prompt and tools, and says so in
+one line on stderr. It keeps your `--settings`, the status line, the session-id hook, undo snapshots (with
+`FHC_SNAPSHOT=1`), the MCP stripping, `--done` and the headless handoff (their paragraphs go in with
+`--append-system-prompt`); `--transcript`, `--delegate` and `--see` are ignored with a note.
+
 Without `--model`, fhc looks for the model Claude Code would start with, in Claude Code's order: `ANTHROPIC_MODEL`,
 then the `"model"` key of managed settings, your last `--settings`, `.claude/settings.local.json` and
 `.claude/settings.json` in the start folder, then `~/.claude/settings.json` (or under `$CLAUDE_CONFIG_DIR`), as
@@ -117,11 +123,15 @@ then the `"model"` key of managed settings, your last `--settings`, `.claude/set
 the outcome (`running stock Claude Code` or `keeping the FreeHand setup`); with no model anywhere it uses the
 FreeHand setup and prints nothing. Not seen: `/model` during a session, and an `ANTHROPIC_MODEL` set in a settings
 file's `"env"` block. Each run's folder under `~/.cache/fhc/runs/` has a `setup` file with one line, `stock MODEL` or
-`freehand MODEL` (`freehand` alone when no model was found), so you can check afterwards which setup a run used. Why: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet
-5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand, and says a smaller model's first-party
-harness "may serve you better". That is one benchmark, and Haiku was not tested there; other baselines are in the
-[FreeHand paper](https://arxiv.org/abs/2612.02442). On an internal benchmark Sonnet also passed more often under
-stock Claude Code, while Haiku showed no significant difference and costs less under fhc, so Haiku stays on fhc.
+`freehand MODEL` (`freehand` alone when no model was found), so you can check afterwards which setup a run used.
+
+Why Sonnet was an exception before: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude
+Sonnet 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand, and Sonnet 5.5 also passed less often
+under fhc on one of our own tasks. Sonnet 5.6 shows no such gap: it passed 78 of 100 runs under fhc and 75 of 100 under
+stock Claude Code, and cost 47% less under fhc. See [Measurements](#measurements).
+
+**On Claude Code before 2.1.354, the alias `sonnet` still runs Sonnet 5.5.** There, use the full id
+(`--model claude-sonnet-5-6`) or set `FHC_STOCK_MODELS=sonnet`.
 
 ### In the VS Code chat panel (untested on a real VS Code)
 
@@ -139,7 +149,7 @@ session (no handoff, no finish-check loop). Each launch is logged to `~/.cache/f
 Checked here only by imitating the panel's launch (stream-json on stdin, `--print`, the extension's own
 `--system-prompt`/`--tools`): the session had only Bash and printed the meter line. Not checked: the real
 extension, its permission prompts, `/` commands and history list, and whether the panel passes `--model` (if it
-passes a Sonnet model, the panel runs stock Claude Code, as above).
+passes a model listed in `FHC_STOCK_MODELS`, the panel runs stock Claude Code, as above).
 
 fhc's own flags (`--transcript`, `--done CMD`, `--done-tries N`, `--delegate`, `--see`, `--deadline HH:MM`,
 `--max-minutes N`, each value flag also as `--flag=VALUE`) are removed before the rest goes to
@@ -190,8 +200,8 @@ passed); `--max-minutes 45` counts from when fhc starts; giving both is an error
 exports the deadline as `FHC_DEADLINE` (epoch seconds), the [harness] meter (hook or proxy) ends with
 `| 12 min left` or `| deadline passed 3 min ago`, and one sentence at the very end of the prompt says the session
 has a deadline. Sub-sessions (`fhc-sub`) and fhc runs started inside the session inherit `FHC_DEADLINE`; if such a
-run is given its own deadline, the earlier one wins. It has no effect for models in `FHC_STOCK_MODELS` (stock
-Claude Code has no meter); fhc says so on stderr when you pass the flag there.
+run is given its own deadline, the earlier one wins. It has no effect for models in `FHC_STOCK_MODELS` (none by
+default; stock Claude Code has no meter); fhc says so on stderr when you pass the flag there.
 
 ### Background jobs: `fhc job start`, `fhc --wait`
 
@@ -311,9 +321,9 @@ adds four sentences of facts to the prompt (`prompt-delegate.md`): the model can
 works in the same project directory with the session's permission flags and settings (not a sandbox: running
 `fhc-sub` is equivalent to running claude), prints its final answer, and pays for its own system prompt. Nothing says
 when to use which model. fhc puts `tools/` on the session's `PATH`, so there is nothing to install. A sub-session
-whose model is in `FHC_STOCK_MODELS` (by default `sonnet`) runs stock Claude Code, with its own prompt
+whose model is in `FHC_STOCK_MODELS` (none by default) runs stock Claude Code, with its own prompt
 and tools (Read, Edit, Write and the rest, under the same permission flags and settings), not the FreeHand setup;
-the fourth sentence of the prompt says so. `FHC_STOCK_MODELS=` keeps every sub in the FreeHand setup. A parent
+the fourth sentence of the prompt says so. A parent
 session that itself runs stock ignores `--delegate`.
 
 - **Not a security boundary.** Allowing the model to run fhc-sub is equivalent to allowing it to run claude: a
@@ -365,7 +375,7 @@ Settings (environment variables):
 
 | variable | default | effect |
 |---|---|---|
-| `FHC_STOCK_MODELS` | `sonnet` | models (spaces or commas) that run stock Claude Code instead of the FreeHand setup: no `--system-prompt`, no `--tools Bash`, no meter hook, no fhc Bash output cap (`BASH_MAX_OUTPUT_LENGTH`, `bashOutputMaxChars`), no `DISABLE_AUTO_COMPACT`. An alias (`haiku`, `sonnet`, `opus`) also matches `claude-*` ids of that family; a full `claude-*` id matches only itself; case is ignored; one trailing `[...]` suffix (`[1m]`) is ignored; `opusplan` counts as `sonnet`. Read from the last `--model`; without one, from `ANTHROPIC_MODEL` or a settings `"model"` (said on stderr). The decision is in the run's `setup` file. Empty (`FHC_STOCK_MODELS=`) turns it off. Reason: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand (one benchmark; Haiku untested there); an internal benchmark showed no significant difference for Haiku, which costs less under fhc |
+| `FHC_STOCK_MODELS` | none | models (spaces or commas) that run stock Claude Code instead of the FreeHand setup: no `--system-prompt`, no `--tools Bash`, no meter hook, no fhc Bash output cap (`BASH_MAX_OUTPUT_LENGTH`, `bashOutputMaxChars`), no `DISABLE_AUTO_COMPACT`. An alias (`haiku`, `sonnet`, `opus`) also matches `claude-*` ids of that family; a full `claude-*` id matches only itself; case is ignored; one trailing `[...]` suffix (`[1m]`) is ignored; `opusplan` counts as `sonnet`. Read from the last `--model`; without one, from `ANTHROPIC_MODEL` or a settings `"model"` (said on stderr). The decision is in the run's `setup` file. Unset or empty: no model. Reason for the default: [Measurements](#measurements) |
 | `FHC_COMPACT=1` | off | keep Claude Code's automatic compaction (FreeHand's default is off). FreeHand setup only: stock models keep compaction anyway |
 | `FHC_MCP=1` | off | load your MCP servers' tools. Off by default (fhc passes `--strict-mcp-config`, plus `--no-chrome --disallowedTools "mcp__*"`, since some servers survive `--strict-mcp-config` (Chrome, the VS Code panel's, plugin servers). With `--mcp-config` only Chrome's tools are denied; `--chrome` keeps Chrome): FreeHand has none, and Claude Code's `--tools` does not remove them; on one machine they were 181 tools, about 70K tokens on every request (Claude Code's `/context`). Servers named with `--mcp-config` load either way |
 | `FHC_MCP_PROMPT=1` | off | add the prompt sentence about `fhc mcp` (only when an MCP server is configured for the folder) |
@@ -496,37 +506,71 @@ screenshots with Read (images only, `hooks/read_images_only.py`). Details: `docs
 
 ## Measurements
 
-The benchmark harness and raw results are not part of this release. Numbers will be published with their raw data.
+### fhc vs stock Claude Code, by model
 
-### Early data: Claude Fable, fhc vs stock Claude Code (code review)
+All of these are our own runs, on private code or on tasks we wrote, with each review or task done headless. The harness
+and raw runs are not published, so treat the numbers as preliminary. Cost is the API-equivalent list price. "fhc" means
+the FreeHand setup.
 
-Early and small. The harness and raw runs are not published yet, so treat these as preliminary.
+| Model | Work | Runs per setup | fhc | stock | fhc cost vs stock |
+|---|---|---|---|---|---|
+| Fable 5.2 | review of 20 commits that introduced a real bug | 20 | 16 found, 3 partly | 16 found, 3 partly | 31% less (with 4 commits with no known defect) |
+| Fable 5.2 | review, planted defects | 15 / 13 | 39/39 caught, of the defects that could be graded | 37/37 caught, of the defects that could be graded | 29% less (13 matched runs) |
+| Fable 5.1 | review, planted defects | 15 | 42/42 caught | 42/42 caught | 34% less |
+| Opus 5.6 | two multi-file coding tasks | 40 | 40 passed | 40 passed | 44% less (with a 3-run control task) |
+| Opus 5.5 | two multi-file coding tasks | 40 | 23 passed | 24 passed | 52% less (with a control task) |
+| Haiku 5.5 | five multi-file coding tasks | 100 | 43 passed | 52 passed (p = 0.26) | 41% less |
+| Sonnet 5.6 | the same five tasks | 100 | 78 passed | 75 passed (p = 0.74) | 47% less |
+| Sonnet 5.5 | the same five tasks | 100 | 63 passed | 74 passed (p = 0.13) | 64% less |
 
-- **Task:** a model reviews a commit in a private Python codebase that has known defects planted in it. There are
-  three rounds: 5, 4 and 5 planted defects. Two rounds also have a control commit that changes no behaviour.
-  Each cell gets 3 fhc runs and 3 stock runs, one model per run, set with `--model`. The fhc arm runs with Bash
-  only, and the stock arm with Bash, Read, Grep and Glob. No run was routed to stock: Fable is not in
-  `FHC_STOCK_MODELS` (it was set empty for the 5.2 runs), and every fhc run logged fhc's harness meter.
-- **Grading:** a defect counts as caught only if the review names the file or function and the actual fault.
-  Claims of bugs that aren't there are counted separately.
+What this supports:
+
+- **Every model runs the FreeHand setup by default.** No significant quality difference was detected in the pooled
+  runs, and fhc cost less in every row.
+- **Sonnet was switched to it on 2026-12-22**, by a rule fixed before the Sonnet 5.6 runs. No task was worse under fhc
+  at p < 0.01, and the task that had set the old default (Sonnet 5.5: 3 of 20 under fhc, 14 of 20 under stock,
+  p = 0.001) passed 20 of 20 in both setups. `FHC_STOCK_MODELS=sonnet` restores the old default.
+- **On Claude Code before 2.1.354 the alias `sonnet` runs Sonnet 5.5**, the model with that one-task gap. There, use
+  the full id `claude-sonnet-5-6` or set `FHC_STOCK_MODELS=sonnet`.
+- **Not measured:** interactive sessions. The review rows are all Fable.
+
+Read the table with these limits:
+
+- "No difference detected" is not "equal". With 13 to 100 runs per setup, a gap of a few bugs or tasks can go unseen.
+- The pooled Haiku and Sonnet rows mix tasks of very different difficulty; the p-values (Fisher exact, two-sided) are
+  descriptive. One Sonnet stock cell is corrected from 18 to 20 of 20: an audit found stale bytecode in the grading.
+  In two of the five tasks (one of them written later) the audit also found the deciding check ambiguous.
+- On Opus 5.6 everything passed in both setups, so those tasks cannot show a small quality gap.
+- One of the five Sonnet 5.6 tasks failed all 40 runs, 20 in each setup, on a check already called ambiguous above. It
+  says nothing about which setup is better.
+- The 5.6 runs used a newer Claude Code than the 5.5 runs (2.1.354 against 2.1.310), so 5.5 against 5.6 is
+  not a controlled comparison.
+- The planted-defect reviews used commits in a private Python codebase, in rounds of 5, 4 and 5 planted defects, 3 runs
+  each: 9 runs and 42 defects per setup. The other 6 of the 15 runs reviewed control commits with nothing planted. A defect
+  counts as caught only if the review names the file or function and the actual fault. On Fable 5.2 two stock runs hit
+  the time limit and left no result (one with 5 planted defects, one control), and one fhc review was only a closing
+  note, in which 1 of its 4 defects could be graded. Every defect that could be graded was caught, so those rows compare
+  cost, not quality.
+
+#### The harder Fable 5.2 review test (2026-12-21)
+
+Earlier tests hit their ceiling, so this one used 20 commits from a private web application that each introduced a bug
+somebody fixed later, plus 4 commits with no known defect. The later fix was the answer key. Each setup reviewed each
+commit once, with the same prompt and sandbox, no network, and a repository holding only that commit and its parent.
 
 | | fhc | stock |
 |---|---|---|
-| Fable 5.1: planted defects caught | 42/42 | 42/42 |
-| Fable 5.1: false findings on clean control commits | 0 (6 runs) | 0 (6 runs) |
-| Fable 5.1: false findings in planted rounds | 0 | 1 |
-| Fable 5.1: cost, 15 runs per arm | $18.29 ($1.22/run) | $27.67 ($1.84/run) |
-| Fable 5.2: cost, 13 matched runs per arm | $19.43 ($1.49/run) | $27.40 ($2.11/run) |
+| Known bug found / partly / missed | 16 / 3 / 1 | 16 / 3 / 1 |
+| Claims checked and found false | 1 of 144 | 0 of 143 |
+| Distinct real defects reported | 127 | 128 |
+| Cost, 24 reviews | $57.40 | $82.81 |
+| Wall time, 24 reviews | 108 min | 170 min |
 
-- **Fable 5.1 grades:** these come from an independent, partly blind re-grade of all 30 reviews, done in stock
-  Claude Code so the tool under test didn't grade itself.
-- **Fable 5.2 accuracy:** not included here yet. The 5.2 row compares cost only. Two of its 15 stock runs hit the
-  30-minute timeout, so those cells are left out of both arms. The 28 5.2 runs that recorded a cost spent $49.52;
-  the two that timed out recorded none.
-- **Costs:** these are Claude Code's own `total_cost_usd`, which is an API-equivalent list price.
-- **What this shows:** on this task both setups found every planted defect, so it can't tell them apart on
-  quality. The fhc arm cost less in every round on both models. With 3 runs per cell this is a small sample, and
-  a harder task is needed to compare quality.
+- fhc was cheaper in 22 of 24 pairs: 28% less per pair (95% interval 20% to 34%).
+- Two graders scored the reviews without knowing the setup and agreed on all 40 grades. Separate blind checkers compared
+  every other claim with the code, mostly by reading. They also marked 4 of 4 planted false claims as wrong.
+- Time is approximate: fhc always went first, and other programs used the machine during some reviews.
+- Each setup differed from the other on one bug each way, so this test still separates the two only weakly on quality.
 
 ## Limits and cautions
 

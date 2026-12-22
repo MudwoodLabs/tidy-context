@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # PostToolUse nudge (never blocks): in a guarded directory, count hands-on tool calls since the last handoff to
-# fhc (fhc / fhc-sub command, or the fhc-delegate skill) and add a one-line reminder at the threshold.
-# State file: "total since last turn" (turn = hands-on calls since the last Stop; reset by fhc-nudge-stop.sh).
+# fhc and add a one-line reminder at the threshold. A handoff is a Bash command that launches fhc (fhc_launch in
+# fhc-scope.sh, shared with the Stop hook). Loading the fhc-delegate skill is not one: the count is there to notice
+# work that stays in the session, and a session that loads the skill and then does the work itself is that case.
+# State file: "total since last turn launched". turn = hands-on calls since the last Stop; launched = what was seen
+# since the last Stop: 1 a launch of fhc, 2 a command fhc_launch could not judge, 0 neither (2 restarts nothing, and
+# stops the Stop hook's why rule like 1). fhc-nudge-stop.sh sets both to 0. Older files have 3 or 4 fields: the rest is 0.
+# A launch from a directory out of scope is recorded too when the session already has a state file; nothing else there is.
 # Scope: fhc_guarded in fhc-scope.sh (as the other three hooks). Default threshold 9 (FHC_NUDGE_THRESHOLD, or the
 # first number in ~/.config/fhc-delegate/nudge). Fails open.
 set +e
@@ -10,22 +15,22 @@ here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=fhc-scope.sh
 . "$here/fhc-scope.sh" 2>/dev/null; [ -n "${FHC_SCOPE_LOADED:-}" ] || exit 0   # scope library missing: fail open
 input="$(cat)" || exit 0
-IFS=$'\001' read -r sid cwd tool key < <(jq -r '[(.session_id//""),(.cwd//""),(.tool_name//""),((.tool_input.command // .tool_input.skill // "")|tostring|gsub("\n";";"))]|join("\u0001")' <<<"$input" 2>/dev/null)
+IFS=$'\001' read -r sid cwd tool < <(jq -r '[(.session_id//""),(.cwd//""),(.tool_name//"")]|join("\u0001")' <<<"$input" 2>/dev/null)
 sid="${sid//[^A-Za-z0-9_-]/}"
 [ -n "$sid" ] || exit 0
-case "$tool" in Bash|Read|Grep|Glob) ;; Skill) case "$key" in fhc-delegate|*:fhc-delegate) ;; *) exit 0;; esac;; *) exit 0;; esac
+case "$tool" in Bash|Read|Grep|Glob) ;; *) exit 0;; esac
 [ -n "$cwd" ] || cwd="$PWD"
-fhc_guarded "$cwd" || exit 0
+dir="${FHC_NUDGE_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/fhc-nudge}/$sid"
+guarded=1; fhc_guarded "$cwd" || guarded=0
+[ "$guarded" = 1 ] || { [ "$tool" = "Bash" ] && [ -r "$dir/state" ]; } || exit 0
 
 # Is this call a handoff (reset)?
-reset=0
-if [ "$tool" = "Skill" ]; then
-  case "$key" in fhc-delegate|*:fhc-delegate) reset=1;; esac
-elif [ "$tool" = "Bash" ]; then
-  lead='(^|[;&|(]|\$\(|((ba|z)?sh)[[:space:]]+-l?c[[:space:]]+["'"'"'])[[:space:]]*'
-  prefix='((time|nohup|env|poetry run|timeout( -[a-z]+)* [0-9]+[smh]?|[A-Za-z_][A-Za-z0-9_]*=[^ ;&|]*)[[:space:]]+)*'
-  grep -qE "${lead}${prefix}([^ ;&|]*/)?(fhc|fhc-sub)([[:space:]]|\$|[;)&|])" <<<"$key" && reset=1
+launch=0
+if [ "$tool" = "Bash" ]; then
+  fhc_launch "$(jq -r '.tool_input.command // "" | tostring' <<<"$input" 2>/dev/null)"
+  case $? in 0) launch=1;; 1) ;; *) launch=2;; esac
 fi
+[ "$guarded" = 1 ] || [ "$launch" != 0 ] || exit 0
 
 thr="${FHC_NUDGE_THRESHOLD:-}"
 if [ -z "$thr" ]; then
@@ -34,22 +39,24 @@ if [ -z "$thr" ]; then
 fi
 [[ "$thr" =~ ^[0-9]+$ ]] && [ "$((10#$thr))" -ge 1 ] && thr=$((10#$thr)) || thr=9
 
-dir="${FHC_NUDGE_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/fhc-nudge}/$sid"
 mkdir -p "$dir" 2>/dev/null || exit 0
 exec 9>"$dir/lock" 2>/dev/null || exit 0
 flock -w 2 9 2>/dev/null || exit 0
-total=0; since=0; last=0; turn=0
-[ -r "$dir/state" ] && read -r total since last turn <"$dir/state"
-[ -n "$turn" ] || turn=0   # old 3-field state files
-[[ "$total" =~ ^[0-9]+$ && "$since" =~ ^[0-9]+$ && "$last" =~ ^[0-9]+$ && "$turn" =~ ^[0-9]+$ ]] || { total=0; since=0; last=0; turn=0; }
-if [ "$reset" = 1 ]; then
+total=0; since=0; last=0; turn=0; launched=0
+[ -r "$dir/state" ] && read -r total since last turn launched <"$dir/state"
+[ -n "$turn" ] || turn=0           # old 3-field state files
+[ -n "$launched" ] || launched=0   # old 3- and 4-field ones
+[[ "$total" =~ ^[0-9]+$ && "$since" =~ ^[0-9]+$ && "$last" =~ ^[0-9]+$ && "$turn" =~ ^[0-9]+$ && "$launched" =~ ^[0-9]+$ ]] || { total=0; since=0; last=0; turn=0; launched=0; }
+[ "$launch" = 1 ] && launched=1
+[ "$launch" = 2 ] && [ "$launched" = 0 ] && launched=2
+if [ "$launch" = 1 ]; then
   since=0; last=0
-else
+elif [ "$guarded" = 1 ]; then
   total=$((total+1)); since=$((since+1)); turn=$((turn+1))
 fi
 nudge=0
-if [ "$reset" = 0 ] && [ "$since" -ge "$thr" ] && [ $((since-last)) -ge "$thr" ]; then nudge=1; last=$since; fi
-echo "$total $since $last $turn" >"$dir/state" 2>/dev/null
+if [ "$launch" != 1 ] && [ "$guarded" = 1 ] && [ "$since" -ge "$thr" ] && [ $((since-last)) -ge "$thr" ]; then nudge=1; last=$since; fi
+echo "$total $since $last $turn $launched" >"$dir/state" 2>/dev/null
 if [ "$nudge" = 1 ]; then
   printf '{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"Reminder (not a block): %s hands-on tool calls this session without handing work to fhc. Route the remaining delegable work through the fhc-delegate skill (run its arm.sh), or say in your report why it is not delegable (Ran on: stock (not delegable) ... why: ...)."}}\n' "$since"
 fi

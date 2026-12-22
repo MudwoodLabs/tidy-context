@@ -17,6 +17,8 @@ This skill is meant to apply to every task on a machine where it is installed, i
 - Bash is enough. fhc has no skills, no MCP, no web search, no subagents, and no Read/Edit tools.
 - The result can be checked afterwards by running something (tests, a probe, a diff), not only by reading the report.
 
+If only one step of a job fails a check, delegate the rest and name the step you kept.
+
 Do not gate on task length. Short tasks lose little, long ones gain more (reasoned, not yet measured; see "Measure it").
 
 ## Keep in the delegating session
@@ -35,7 +37,7 @@ For a task that passes the checks above, run `~/.claude/skills/fhc-delegate/arm.
 The user sets the mode, in this order of precedence:
 1. `FHC_DELEGATE_MODE` in the environment (per session),
 2. the first word of `~/.config/fhc-delegate/mode` (standing setting; delete the file to return to the default),
-3. default `fhc`: every delegable task goes to fhc; fhc then runs Sonnet as stock Claude Code (FHC_STOCK_MODELS, see the README), so the marker's setup says which ran.
+3. default `fhc`: every delegable task goes to fhc. fhc runs every model in the FreeHand setup unless `FHC_STOCK_MODELS` lists it (see the README); the marker's setup says which ran.
 
 Modes: `fhc` (always delegate; the default), `stock` (never delegate), `random` (opt-in, for benchmarks only: a fair coin per task, so the logged runs are an unbiased sample). Anything else makes the script exit 2; do not guess, ask the user. If the user names an arm for a task in words, use it and log mode=`user`.
 
@@ -43,14 +45,14 @@ Modes: `fhc` (always delegate; the default), `stock` (never delegate), `random` 
 
 End the reply for every task that went through "Choose the arm" with one marker line, as plain text on its own line, so it shows in the desktop app, the terminal and the VS Code panel alike:
 
-- Delegated: `Ran on: fhc (mode fhc) · setup stock · sonnet · $0.30 · 54 s` (setup = what fhc really ran: `freehand`, or `stock` when fhc sent the model to stock Claude Code, read from fhc's stderr line `running stock Claude Code` or the run's `setup` file; model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price). A Sonnet run is `setup stock` by default, so never write it as if it ran the FreeHand setup.
+- Delegated: `Ran on: fhc (mode fhc) · setup freehand · sonnet · $0.30 · 54 s` (setup = what fhc really ran: `freehand`, or `stock` when fhc sent the model to stock Claude Code, read from fhc's stderr line `running stock Claude Code` or the run's `setup` file; model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price). Sonnet runs are `setup freehand` by default, but `FHC_STOCK_MODELS` can change that on any machine, so read the run's `setup` file rather than assume it.
 - Coin flip in the opt-in `random` mode landed on stock: `Ran on: stock (mode random) · <thread model> · why: coin flip` (thread model = the model your session reports; write `model unknown` if you did not read it; add the cost only if you measured it).
 - Mode says never delegate: `Ran on: stock (mode stock) · <thread model> · why: delegation off`.
 - Skipped because the task failed a check above: `Ran on: stock (not delegable) · <thread model> · why: <short reason>`, a few words naming the check it failed, in the project's own terms where it has them: `needs MCP`, `needs a skill`, `needs the browser`, `needs a decision from the user`, `not checkable by running something`.
 
 - The user named stock for this task: `Ran on: stock (mode user) · <thread model> · why: user chose`.
 
-Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell delegation turned off, a task that could not be delegated, and (in `random` mode only) a coin flip apart.
+Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell delegation turned off, a task that could not be delegated, and (in `random` mode only) a coin flip apart. The `why:` must name the failed check. A short read or status turn needs no more than its reason, but on a turn with 8 or more hands-on calls and no fhc launch the Stop hook questions a reason in which it recognises none of the checks (it looks for known wording and lists it).
 
 Use the mode exactly as `arm.sh` printed it, or `user` when the user named the arm. Never write a cost you did not read from a result. The marker is separate from the log line; write both.
 
@@ -70,7 +72,7 @@ Sessions on a machine with fhc installed have this skill; a hosted session elsew
    - Do not write the expected value or the assertion into the brief. Ask the worker to derive the expected value from the code's own accounting first, and to report `PREMISE: holds` or `PREMISE: fails` with the lines that show it, before writing any test.
    - If the premise fails, the finish line is that report, not a test.
    Why: on 2026-12-10 a brief told fhc which value to assert; the test failed on main and looked like a bug, but the expected value was wrong (the app never counted that player as on the field). fhc did what it was asked; the error came from the brief.
-3. `fhc -p "$(cat prompt)" --model <model> --permission-mode acceptEdits --allowedTools "Bash" --output-format json`, in the background, with a Monitor on the result file. Use the cheapest model that fits (Sonnet 5.6 for mechanical fixes; Opus 5.6 only where judgement decides the result). `fhc --model sonnet` (also `sonnet[1m]`, a `claude-sonnet-*` id, or `opusplan`) runs stock Claude Code by default, not the FreeHand setup (haiku and opus keep it), unless `FHC_STOCK_MODELS` is set otherwise (empty = off; see the README). Without `--model`, fhc decides from the model Claude Code would pick (ANTHROPIC_MODEL, then a settings `model`) and says on stderr where it came from; pass `--model` anyway so the log names it.
+3. `fhc -p "$(cat prompt)" --model <model> --permission-mode acceptEdits --allowedTools "Bash" --output-format json`, in the background, with a Monitor on the result file. Use the cheapest model that fits (Sonnet 5.6 for mechanical fixes; Opus 5.6 only where judgement decides the result). Name the model by its full id and read `modelUsage` in the result to see what ran: Claude Code before 2.1.354 runs the alias `opus` as Opus 5.5 and `sonnet` as Sonnet 5.5, and caps the 5.6 ids and Fable 5.2 at a 200k context, where a long fhc run dies with "Prompt is too long". On such a version add `[1m]` to the id; its cost figure for `claude-fable-5-2[1m]` is then about 0.3 of list price, so price Fable from the token counts. Every model, Sonnet included, runs the FreeHand setup by default; `FHC_STOCK_MODELS=sonnet` runs Sonnet as stock Claude Code instead (see the README). Sonnet 5.5 passed less often under fhc on one task, so on a Claude Code before 2.1.354 use `claude-sonnet-5-6`, not `sonnet`, or set `FHC_STOCK_MODELS=sonnet`. Without `--model`, fhc decides from the model Claude Code would pick (ANTHROPIC_MODEL, then a settings `model`) and says on stderr where it came from; pass `--model` anyway so the log names it.
 4. Read the diff yourself. Re-run the tests the report names. Plant a failure in the code under test and confirm the new test catches it, as the repo rules require.
    For a reproducing test (one that fails on the base), the plant runs the other way: apply the narrowest real fix and check the test passes. A change that only makes the assertion true (in that run, enlarging the field) proves nothing. Before calling it a bug, re-check the premise yourself against the code, not against the worker's report.
 5. Open the PR from the delegating session, following the project's rules.
@@ -81,7 +83,7 @@ A hostile review, a re-review of a fix round, a change verdict or any other Opus
 
 - fhc has no skills: for a change verdict, paste the change-verdict skill's rubric (its SKILL.md) into the prompt, and ask for the same JSON block back.
 - The prompt keeps the "You are the delegated session: do this task yourself" line. It stops the reviewer from handing the check on; it does not stop the delegating session from running the check through fhc.
-- Sonnet workers and Opus checks are separate runs with separate markers and log rows: the worker's `setup stock`, the check's `setup freehand`.
+- Sonnet workers and Opus checks are separate runs with separate markers and log rows: both `setup freehand` by default.
 
 ## Isolation for review-style runs
 
@@ -91,9 +93,18 @@ For runs that must not see other files (calibrations, blind reviews): clean `CLA
 
 Append one JSON line per run to this machine's log (local, never committed), at the path `~/.claude/skills/fhc-delegate/arm.sh --log` prints. Fields: date, task, arm, mode (as printed by arm.sh, or `user`), model (the `--model` value only, no notes), setup (`freehand` or `stock`: what fhc really ran, from its stderr line or the run's `setup` file; `null` for arm `stock`), fhc cost and turns from the JSON result, the thread's own cost for the same stretch (`bench/sessions.py` where that machine has it; otherwise write `null` and say it was not measured), wall time, and whether the diff was accepted as is. After about 20 delegations, compare with stock sessions of similar tasks. Until then, report only what the log shows.
 
-## Evidence so far (all measured 2026-12-10, list-price cost, one run each)
+## Evidence so far (list-price cost; details in the README under Measurements)
 
-- Contrast fix (small): fhc $0.30, stock $0.51. Thread's own cost for that stretch: $0.93 (includes work that was not delegation).
-- Fix plus test (medium): fhc $0.545, stock $0.578; neither could run its test (no database).
-- 8 review cases, Opus 5.5, no denied commands: fhc $4.89, stock $5.89; fhc about 22% fewer no-cache tokens; fhc slower (slowest session 127.4 s vs 101.7 s). Catch rate equal (5 of 6 each).
-- Not measured: savings inside a long thread; hand-off overhead on its own; variance across repeats.
+| Work | Model | Quality, fhc vs stock | fhc cost |
+|---|---|---|---|
+| Code review, 24 real commits | Fable 5.2 | 16 of 20 known bugs each | 31% less |
+| Multi-file coding, 40 runs each | Opus 5.6 | 40 vs 40 passed; too easy to show a small gap | 44% less |
+| Multi-file coding, 40 runs each | Opus 5.5 | 23 vs 24 passed | 52% less |
+| Multi-file coding, 100 runs each | Haiku 5.5 | 43 vs 52 passed, not significant | 41% less |
+| Multi-file coding, 100 runs each | Sonnet 5.6 | 78 vs 75 passed, not significant | 47% less |
+| Multi-file coding, 100 runs each | Sonnet 5.5 | 63 vs 74 passed; most of the gap is one task | 64% less |
+
+- So reviews and multi-file coding belong on fhc, on every model, whenever the checks above hold. (The review rows are Fable only.)
+- On one Sonnet 5.6 task all 40 runs failed, on a check already found ambiguous. The 5.6 runs used a newer Claude Code than the 5.5 runs, so 5.5 against 5.6 is not a controlled comparison.
+- Small single tasks (2026-12-10, one run each): a contrast fix cost $0.30 on fhc and $0.51 on stock; a fix plus test $0.545 and $0.578.
+- Not measured: what delegating saves inside a long thread; the cost of the hand-off itself.

@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Which models run stock Claude Code instead of fhc's FreeHand setup (FHC_STOCK_MODELS).
 
-FHC_STOCK_MODELS holds model names separated by spaces or commas. Unset means DEFAULT ("sonnet"); set to the empty
-string it is off: no model is routed. Why the default: FreeHand's README (github.com/microsoft/FreeHand) reports
-one benchmark, Terminal-Bench 4, where Claude Sonnet 5.5 scored 41.6% in Claude Code and 34.9% in FreeHand (Haiku
-was not tested there). On an internal benchmark Sonnet passed more often under stock Claude Code, while Haiku showed
-no significant difference and costs less under fhc, so Haiku stays on fhc.
+FHC_STOCK_MODELS holds model names separated by spaces or commas. Unset means DEFAULT, which is empty: no model is
+routed, as when it is set to the empty string. FHC_STOCK_MODELS=sonnet, the default until 2026-12-22, runs Sonnet as
+stock Claude Code. Why the default changed: Sonnet 5.5 had passed less often under fhc on one of our tasks, but Sonnet
+5.6 passed 78 of 100 runs under fhc and 75 of 100 under stock Claude Code, at 47% lower cost (README, Measurements).
 
 An entry matches a model value, case-insensitively, if the two are equal, or if they are equal after one trailing
 bracket suffix such as [1m] is taken off the model (sonnet[1m] matches "sonnet"), or if the entry is one of the
@@ -32,7 +31,7 @@ import os
 import re
 import sys
 
-DEFAULT = "sonnet"
+DEFAULT = ""
 ALIASES = ("haiku", "sonnet", "opus")
 
 

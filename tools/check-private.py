@@ -3,7 +3,8 @@
 
   check-private.py --diff BASE HEAD     lines added between BASE and HEAD, plus those commits' messages
   check-private.py --staged             lines staged for the next commit (pre-commit hook)
-  check-private.py --file PATH [NAME]   one file, e.g. a commit message or a PR description (NAME labels it)
+  check-private.py --file PATH [PATH ...]   every file given; an unreadable one stops the run with exit 2
+  check-private.py --file PATH --name NAME  one file, shown as NAME (a commit message, a PR description)
   check-private.py --tree               every tracked file at HEAD
 
 What it looks for:
@@ -17,8 +18,8 @@ What it looks for:
           --patterns FILE, else ~/.config/tidy-context/private-patterns.
 
 Output names where each hit is and its kind, and never the text it matched (CI logs of a public repo are public).
---show prints the matched text too; use it only on your own machine. Exit 1 on any hit, 2 when the private list
-is missing or empty (pass --no-private-list to accept that knowingly), 0 when clean. It always prints what it
+--show prints the matched text too; use it only on your own machine. Exit 1 on any hit, 2 when a --file cannot be
+read or the private list is missing or empty (pass --no-private-list to accept that knowingly), 0 when clean. It always prints what it
 scanned, so a run that scanned nothing is visible.
 """
 import argparse
@@ -112,16 +113,19 @@ def numbered(label, text):
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--diff", nargs=2, metavar=("BASE", "HEAD"))
     g.add_argument("--staged", action="store_true")
-    g.add_argument("--file", nargs="+", metavar="PATH")
+    g.add_argument("--file", nargs="+", action="extend", metavar="PATH")   # extend: --file A --file B scans both
     g.add_argument("--tree", action="store_true")
-    ap.add_argument("--patterns")
-    ap.add_argument("--show", action="store_true")
-    ap.add_argument("--no-private-list", action="store_true")
+    ap.add_argument("--name", help="with --file and one PATH: the label to show instead of the path")
+    ap.add_argument("--patterns", metavar="FILE", help="the private list, when $PRIVATE_PATTERNS is not set")
+    ap.add_argument("--show", action="store_true", help="print the matched text too")
+    ap.add_argument("--no-private-list", action="store_true", help="run without the private list")
     args = ap.parse_args()
+    if args.name is not None and (not args.file or len(args.file) != 1):
+        ap.error("--name needs --file with exactly one PATH")
 
     private = load_private(args)
     if not private and not args.no_private_list:
@@ -142,10 +146,18 @@ def main():
         items += list(added_lines(git("diff", "--cached", "--no-color", "-U0", "--no-ext-diff")))
         scanned = "%d staged added lines" % len(items)
     elif args.file:
-        path, name = args.file[0], (args.file[1] if len(args.file) > 1 else args.file[0])
-        with open(path, errors="replace") as f:
-            items += list(numbered(name, f.read()))
-        scanned = "%d lines of %s" % (len(items), name)
+        parts = []
+        for path in args.file:
+            name = args.name or path
+            try:
+                with open(path, errors="replace") as f:
+                    lines = list(numbered(name, f.read()))
+            except OSError as e:
+                print("check-private: cannot read %s (%s); nothing was checked" % (name, e.strerror), file=sys.stderr)
+                return 2
+            items += lines
+            parts.append("%d lines of %s" % (len(lines), name))
+        scanned = ", ".join(parts)
     else:
         files = git("ls-files", "-z").split("\0")
         for p in filter(None, files):

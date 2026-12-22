@@ -2,6 +2,7 @@
 install.py against a throwaway HOME (links, lists, settings.json registration, idempotence, backups)."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +32,57 @@ class ShellSuites(unittest.TestCase):
 
     def test_audit(self):
         self.run_suite("claude_hooks_audit.sh", AUDIT=os.path.join(HOOKS, "fhc-audit.py"))
+
+
+class ReadmeClaims(unittest.TestCase):
+    def setUp(self):
+        with open(os.path.join(REPO, "README.md")) as f:
+            self.text = f.read()
+        self.flat = " ".join(self.text.split())
+
+    def test_measurement_limits_match_the_table(self):
+        table = self.text.split("### fhc vs stock Claude Code, by model")[1].split("What this supports")[0]
+        rows = [l.split("|") for l in table.splitlines() if l.startswith("|")][2:]
+        self.assertGreaterEqual(len(rows), 8)
+        runs = [int(n) for r in rows for n in re.findall(r"\d+", r[3])]
+        self.assertIn(f"With {min(runs)} to {max(runs)} runs per setup", self.flat)
+        partial = [r for r in rows if "39/39" in r[4]]
+        self.assertEqual(len(partial), 1)
+        for cell in partial[0][4:6]:
+            self.assertIn("of the defects that could be graded", cell)
+        self.assertIn("rounds of 5, 4 and 5 planted defects, 3 runs each: 9 runs and 42 defects per setup", self.flat)
+
+    def test_hook_requirements_are_stated(self):
+        section = self.flat.split("### Delegation hooks for stock Claude Code")[1].split("## Use in any project")[0]
+        self.assertIn("need bash 4 or newer, `flock` and `jq`", section)
+        self.assertIn("with macOS's own bash the counter and the Stop hook do nothing", section)
+
+    @unittest.skipIf(NEEDS, f"the hooks need {', '.join(NEEDS)} (not installed here)")
+    def test_without_flock_counter_and_stop_do_nothing_and_the_guard_works(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        proj, exempt, tp = (os.path.join(d, n) for n in ("proj", "exempt", "t.jsonl"))
+        os.mkdir(proj)
+        open(exempt, "w").close()
+        with open(tp, "w") as f:
+            f.write('{"type":"user","message":{"content":"go"}}\n'
+                    '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}\n')
+        tools = ("bash", "env", "jq", "git", "awk", "sed", "grep", "cat", "dirname", "readlink", "head", "tail", "mkdir",
+                 "tr", "wc", "cut")
+        for have_flock in (True, False):                       # True is the control: the same setup does block
+            path = os.path.join(d, f"bin-{have_flock}")
+            os.mkdir(path)
+            for t in tools + (("flock",) if have_flock else ()):
+                os.symlink(shutil.which(t), os.path.join(path, t))
+            env = {"HOME": d, "PATH": path, "FHC_EXEMPT_PATHS": exempt, "FHC_NUDGE_STATE_DIR": os.path.join(d, f"st-{have_flock}")}
+            run = lambda hook, **kw: subprocess.run([os.path.join(HOOKS, hook)], input=json.dumps(
+                {"session_id": "s", "cwd": proj, **kw}), capture_output=True, text=True, env=env)
+            for _ in range(3):
+                run("fhc-nudge-counter.sh", tool_name="Bash", tool_input={"command": "ls"})
+            stop = run("fhc-nudge-stop.sh", transcript_path=tp)
+            self.assertEqual(stop.returncode, 0, stop.stderr)
+            self.assertEqual('"block"' in stop.stdout, have_flock)
+            self.assertIn('"deny"', run("fhc-delegate-guard.sh", tool_name="Bash", tool_input={"command": "pytest"}).stdout)
 
 
 class Install(unittest.TestCase):

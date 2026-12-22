@@ -37,7 +37,7 @@ it stops the sub-session the same way.
 Only the newest model of each family runs: an older claude-* id (claude-fable-5-1) is swapped for the newest
 (claude-fable-5-2) with a one-line note on stderr (hooks/newest_models.py).
 
-A model listed in FHC_STOCK_MODELS (default sonnet; hooks/stock_models.py) makes the sub's fhc run stock
+A model listed in FHC_STOCK_MODELS (default none; hooks/stock_models.py) makes the sub's fhc run stock
 Claude Code instead of the FreeHand setup; the row's "setup" field and the stderr line say which ("fhc" or "stock").
 
 Prints the sub-session's result text on stdout, one line `[sub] model ... cost $... turns ... setup ...` on stderr,
