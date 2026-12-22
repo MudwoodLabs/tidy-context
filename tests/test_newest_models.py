@@ -17,7 +17,7 @@ from test_delegate import Base  # noqa: E402
 class TableTest(unittest.TestCase):
     def test_table(self):
         self.assertEqual(NEWEST, {"fable": "claude-fable-5-2", "mythos": "claude-mythos-5-2",
-                                  "opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5",
+                                  "opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6",
                                   "haiku": "claude-haiku-5-5"})
 
     def test_family(self):
@@ -33,19 +33,19 @@ class TableTest(unittest.TestCase):
 class SwapTest(unittest.TestCase):
     def test_older_ids_swapped(self):
         for old, new in (("claude-fable-5-1", "claude-fable-5-2"), ("claude-fable-5", "claude-fable-5-2"),
-                         ("claude-mythos-5-1", "claude-mythos-5-2"), ("claude-opus-5", "claude-opus-5-5"),
-                         ("claude-opus-4-8", "claude-opus-5-5"), ("claude-sonnet-5", "claude-sonnet-5-5"),
-                         ("claude-sonnet-4-6", "claude-sonnet-5-5"), ("claude-haiku-4-5", "claude-haiku-5-5"),
-                         ("claude-3-5-sonnet-20241022", "claude-sonnet-5-5"), ("Claude-Opus-4-6", "claude-opus-5-5"),
-                         ("claude-opus-4-6[1m]", "claude-opus-5-5[1m]"),
-                         ("claude-opus-4-5@20251101", "claude-opus-5-5")):
+                         ("claude-mythos-5-1", "claude-mythos-5-2"), ("claude-opus-5", "claude-opus-5-6"),
+                         ("claude-opus-4-8", "claude-opus-5-6"), ("claude-sonnet-5", "claude-sonnet-5-6"),
+                         ("claude-sonnet-4-6", "claude-sonnet-5-6"), ("claude-haiku-4-5", "claude-haiku-5-5"),
+                         ("claude-3-5-sonnet-20241022", "claude-sonnet-5-6"), ("Claude-Opus-4-6", "claude-opus-5-6"),
+                         ("claude-opus-4-6[1m]", "claude-opus-5-6[1m]"),
+                         ("claude-opus-4-5@20251101", "claude-opus-5-6")):
             with self.subTest(old=old):
                 self.assertEqual(newest(old), new)
 
     def test_kept(self):
         for model in ("fable", "opus", "sonnet", "haiku", "best", "opusplan", "default", "sonnet[1m]",
-                      "claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5", "claude-sonnet-5-5",
-                      "claude-haiku-5-5", "CLAUDE-OPUS-5-5", "claude-opus-5-5[1m]", "claude-instant-1",
+                      "claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-6", "claude-sonnet-5-6",
+                      "claude-haiku-5-5", "CLAUDE-OPUS-5-6", "claude-opus-5-6[1m]", "claude-instant-1",
                       "anthropic.claude-opus-4-8", "global.anthropic.claude-fable-5-1",
                       "", None):
             with self.subTest(model=model):
@@ -67,11 +67,11 @@ class ArgsTest(unittest.TestCase):
 
     def test_equals_form(self):
         r = parse(["--model=claude-opus-4-8", "-p", "t"], env={})
-        self.assertEqual(r["pass"][0], "--model=claude-opus-5-5")
-        self.assertEqual(r["model"], "claude-opus-5-5")
+        self.assertEqual(r["pass"][0], "--model=claude-opus-5-6")
+        self.assertEqual(r["model"], "claude-opus-5-6")
 
     def test_aliases_and_newest_untouched(self):
-        for m in ("opus", "fable", "claude-sonnet-5-5"):
+        for m in ("opus", "fable", "claude-sonnet-5-6"):
             r = parse(["--model", m], env={})
             self.assertEqual(r["pass"], ["--model", m])
             self.assertEqual(r["swapped"], [])
@@ -110,9 +110,9 @@ class LauncherSwapTest(unittest.TestCase):
         p, calls, _ = self.fhc("-p", "task", "--model", "claude-sonnet-5")
         self.assertEqual(p.returncode, 0, p.stderr)
         a = calls[-1]["argv"]
-        self.assertEqual(a[a.index("--model") + 1], "claude-sonnet-5-5")
+        self.assertEqual(a[a.index("--model") + 1], "claude-sonnet-5-6")
         self.assertNotIn("--system-prompt", a)                        # stock Claude Code (FHC_STOCK_MODELS default)
-        self.assertIn("model claude-sonnet-5-5 is in FHC_STOCK_MODELS", p.stderr)
+        self.assertIn("model claude-sonnet-5-6 is in FHC_STOCK_MODELS", p.stderr)
 
     def test_alias_passes_through(self):
         p, calls, _ = self.fhc("-p", "task", "--model", "opus")
@@ -128,11 +128,11 @@ class SubSwapTest(Base):
         self.assertEqual(p.returncode, 0, p.stderr)
         (c,) = self.calls()
         a = c["argv"]
-        self.assertEqual(a[a.index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(a[a.index("--model") + 1], "claude-opus-5-6")
         lines = [x for x in p.stderr.splitlines() if "is not the newest" in x]
-        self.assertEqual(lines, [note("fhc-sub", "claude-opus-4-8", "claude-opus-5-5")])   # fhc adds none
+        self.assertEqual(lines, [note("fhc-sub", "claude-opus-4-8", "claude-opus-5-6")])   # fhc adds none
         (row,) = self.rows()
-        self.assertEqual(row["model"], "claude-opus-5-5")
+        self.assertEqual(row["model"], "claude-opus-5-6")
 
     def test_sub_alias_untouched(self):
         p = self.sub("--model", "haiku", "t")

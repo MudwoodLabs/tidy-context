@@ -96,9 +96,11 @@ fhc mcp call myserver TOOL '{"a": 1}'   # call one tool; its tools are never loa
 
 **Only the newest model of each family runs.** An older `claude-*` id is swapped for the newest one of its family,
 with one line on stderr: `--model claude-fable-5-1` runs `claude-fable-5-2`, `--model claude-sonnet-5` runs
-`claude-sonnet-5-5` (a `[1m]` suffix is kept). The newest ids are listed in `hooks/newest_models.py` (from
-Anthropic's models overview, read 2026-12-15). Aliases (`fable`, `opus`, `sonnet`, `haiku`) pass through unchanged:
-on the Anthropic API Claude Code already resolves them to the newest model. Bedrock ids (`anthropic.claude-…`) are
+`claude-sonnet-5-6` (a `[1m]` suffix is kept). The newest ids are listed in `hooks/newest_models.py` (from
+Anthropic's models overview, read 2026-12-21). Aliases (`fable`, `opus`, `sonnet`, `haiku`) pass through unchanged:
+on the Anthropic API Claude Code resolves them to the newest model it knows. That needs a recent Claude Code: 2.1.310
+runs `opus` as Opus 5.5 and caps `claude-opus-5-6` at a 200k context (add `[1m]` for the full window); 2.1.354 is the
+first version that knows Opus 5.6 and Sonnet 5.6. Bedrock ids (`anthropic.claude-…`) are
 not rewritten, and only an explicit `--model` is swapped, not `--fallback-model`, a model from settings,
 `ANTHROPIC_MODEL` or `/model`. `fhc-sub --model` swaps the same way.
 
