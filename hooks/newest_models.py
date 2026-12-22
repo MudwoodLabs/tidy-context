@@ -8,7 +8,8 @@ newest(model) takes a --model value and returns the id to run instead, or None t
 family that is not that family's newest id is swapped (claude-fable-5-1 -> claude-fable-5-2,
 claude-3-5-sonnet-20241022 -> claude-sonnet-5-6), keeping a context suffix such as [1m]. Kept as given:
 - aliases (fable, opus, sonnet, haiku, best, opusplan, default, ...): Claude Code resolves them itself, and on the
-  Anthropic API opus, sonnet, haiku and fable resolve to the newest model (code.claude.com/docs/en/model-config)
+  Anthropic API opus, sonnet, haiku and fable resolve to the newest model that Claude Code version knows
+  (code.claude.com/docs/en/model-config); Opus 5.6 and Sonnet 5.6 need Claude Code 2.1.354
 - the newest ids themselves, in any case
 - claude-* ids of no family listed here: Claude Code reports an unknown model on the first request
 - provider ids that do not start with claude- (Bedrock's anthropic.claude-... and global.anthropic.claude-...):
