@@ -120,8 +120,9 @@ file's `"env"` block. Each run's folder under `~/.cache/fhc/runs/` has a `setup`
 `freehand MODEL` (`freehand` alone when no model was found), so you can check afterwards which setup a run used. Why: FreeHand's README (github.com/microsoft/FreeHand, lines 182-184) reports Claude Sonnet
 5.5 at 41.6% on Terminal-Bench 4 in Claude Code and 34.9% in FreeHand, and says a smaller model's first-party
 harness "may serve you better". That is one benchmark, and Haiku was not tested there; other baselines are in the
-[FreeHand paper](https://arxiv.org/abs/2612.02442). On an internal benchmark Sonnet also passed more often under
-stock Claude Code, while Haiku showed no significant difference and costs less under fhc, so Haiku stays on fhc.
+[FreeHand paper](https://arxiv.org/abs/2612.02442). In our own runs Sonnet 5.5 also passed less often under
+fhc on one task, though not on later ones, while Haiku showed no significant difference and cost less under fhc, so Haiku
+stays on fhc. See [Measurements](#measurements).
 
 ### In the VS Code chat panel (untested on a real VS Code)
 
@@ -496,37 +497,57 @@ screenshots with Read (images only, `hooks/read_images_only.py`). Details: `docs
 
 ## Measurements
 
-The benchmark harness and raw results are not part of this release. Numbers will be published with their raw data.
+### fhc vs stock Claude Code, by model
 
-### Early data: Claude Fable, fhc vs stock Claude Code (code review)
+All of these are our own runs, on private code or on tasks we wrote, with each review or task done headless. The harness
+and raw runs are not published, so treat the numbers as preliminary. Cost is the API-equivalent list price. "fhc" means
+the FreeHand setup here, including for Sonnet, which fhc otherwise sends to stock Claude Code.
 
-Early and small. The harness and raw runs are not published yet, so treat these as preliminary.
+| Model | Work | Runs per setup | fhc | stock | fhc cost vs stock |
+|---|---|---|---|---|---|
+| Fable 5.2 | review of 20 commits that introduced a real bug | 20 | 16 found, 3 partly | 16 found, 3 partly | 31% less (with 4 commits with no known defect) |
+| Fable 5.2 | review, planted defects | 15 / 13 | 39/39 caught | 37/37 caught | 29% less (13 matched runs) |
+| Fable 5.1 | review, planted defects | 15 | 42/42 caught | 42/42 caught | 34% less |
+| Opus 5.5 | two multi-file coding tasks | 40 | 23 passed | 24 passed | 52% less (with a control task) |
+| Haiku 5.5 | five multi-file coding tasks | 100 | 43 passed | 52 passed (p = 0.26) | 41% less |
+| Sonnet 5.5 | the same five tasks | 100 | 63 passed | 74 passed (p = 0.13) | 64% less |
 
-- **Task:** a model reviews a commit in a private Python codebase that has known defects planted in it. There are
-  three rounds: 5, 4 and 5 planted defects. Two rounds also have a control commit that changes no behaviour.
-  Each cell gets 3 fhc runs and 3 stock runs, one model per run, set with `--model`. The fhc arm runs with Bash
-  only, and the stock arm with Bash, Read, Grep and Glob. No run was routed to stock: Fable is not in
-  `FHC_STOCK_MODELS` (it was set empty for the 5.2 runs), and every fhc run logged fhc's harness meter.
-- **Grading:** a defect counts as caught only if the review names the file or function and the actual fault.
-  Claims of bugs that aren't there are counted separately.
+What this supports:
+
+- **Fable, Opus and Haiku run the FreeHand setup.** No quality difference was detected, and fhc cost less.
+- **Sonnet runs stock Claude Code, as a cautious default.** The gap comes mostly from one task (3 of 20 against 14 of
+  20, p = 0.001). On the three tasks written later, fhc passed 50 of 60 and stock 45 of 60. If cost matters more to
+  you, `FHC_STOCK_MODELS=` (empty) puts Sonnet on the FreeHand setup.
+- **Not measured:** Opus 5.6 and Sonnet 5.6, which are newer than these runs, and interactive sessions.
+
+Read the table with these limits:
+
+- "No difference detected" is not "equal". With 20 to 40 runs per setup, a gap of a few bugs or tasks can go unseen.
+- The pooled Haiku and Sonnet rows mix tasks of very different difficulty; the p-values (Fisher exact, two-sided) are
+  descriptive. One Sonnet stock cell is corrected from 18 to 20 of 20: an audit found stale bytecode in the grading.
+  In two of the five tasks (one of them written later) the audit also found the deciding check ambiguous.
+- In the planted-defect reviews nearly everything was caught, so those rows compare cost, not quality. Two stock runs
+  on Fable 5.2 hit the time limit and are left out.
+
+#### The harder Fable 5.2 review test (2026-12-21)
+
+Earlier tests hit their ceiling, so this one used 20 commits from a private web application that each introduced a bug
+somebody fixed later, plus 4 commits with no known defect. The later fix was the answer key. Each setup reviewed each
+commit once, with the same prompt and sandbox, no network, and a repository holding only that commit and its parent.
 
 | | fhc | stock |
 |---|---|---|
-| Fable 5.1: planted defects caught | 42/42 | 42/42 |
-| Fable 5.1: false findings on clean control commits | 0 (6 runs) | 0 (6 runs) |
-| Fable 5.1: false findings in planted rounds | 0 | 1 |
-| Fable 5.1: cost, 15 runs per arm | $18.29 ($1.22/run) | $27.67 ($1.84/run) |
-| Fable 5.2: cost, 13 matched runs per arm | $19.43 ($1.49/run) | $27.40 ($2.11/run) |
+| Known bug found / partly / missed | 16 / 3 / 1 | 16 / 3 / 1 |
+| Claims checked and found false | 1 of 144 | 0 of 143 |
+| Distinct real defects reported | 127 | 128 |
+| Cost, 24 reviews | $57.40 | $82.81 |
+| Wall time, 24 reviews | 108 min | 170 min |
 
-- **Fable 5.1 grades:** these come from an independent, partly blind re-grade of all 30 reviews, done in stock
-  Claude Code so the tool under test didn't grade itself.
-- **Fable 5.2 accuracy:** not included here yet. The 5.2 row compares cost only. Two of its 15 stock runs hit the
-  30-minute timeout, so those cells are left out of both arms. The 28 5.2 runs that recorded a cost spent $49.52;
-  the two that timed out recorded none.
-- **Costs:** these are Claude Code's own `total_cost_usd`, which is an API-equivalent list price.
-- **What this shows:** on this task both setups found every planted defect, so it can't tell them apart on
-  quality. The fhc arm cost less in every round on both models. With 3 runs per cell this is a small sample, and
-  a harder task is needed to compare quality.
+- fhc was cheaper in 22 of 24 pairs: 28% less per pair (95% interval 20% to 34%).
+- Two graders scored the reviews without knowing the setup and agreed on all 40 grades. Separate blind checkers compared
+  every other claim with the code, mostly by reading. They also marked 4 of 4 planted false claims as wrong.
+- Time is approximate: fhc always went first, and other programs used the machine during some reviews.
+- Each setup differed from the other on one bug each way, so this test still separates the two only weakly on quality.
 
 ## Limits and cautions
 

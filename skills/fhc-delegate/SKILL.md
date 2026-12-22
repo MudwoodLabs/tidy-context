@@ -70,7 +70,7 @@ Sessions on a machine with fhc installed have this skill; a hosted session elsew
    - Do not write the expected value or the assertion into the brief. Ask the worker to derive the expected value from the code's own accounting first, and to report `PREMISE: holds` or `PREMISE: fails` with the lines that show it, before writing any test.
    - If the premise fails, the finish line is that report, not a test.
    Why: on 2026-12-10 a brief told fhc which value to assert; the test failed on main and looked like a bug, but the expected value was wrong (the app never counted that player as on the field). fhc did what it was asked; the error came from the brief.
-3. `fhc -p "$(cat prompt)" --model <model> --permission-mode acceptEdits --allowedTools "Bash" --output-format json`, in the background, with a Monitor on the result file. Use the cheapest model that fits (Sonnet 5.6 for mechanical fixes; Opus 5.6 only where judgement decides the result). `fhc --model sonnet` (also `sonnet[1m]`, a `claude-sonnet-*` id, or `opusplan`) runs stock Claude Code by default, not the FreeHand setup (haiku and opus keep it), unless `FHC_STOCK_MODELS` is set otherwise (empty = off; see the README). Without `--model`, fhc decides from the model Claude Code would pick (ANTHROPIC_MODEL, then a settings `model`) and says on stderr where it came from; pass `--model` anyway so the log names it.
+3. `fhc -p "$(cat prompt)" --model <model> --permission-mode acceptEdits --allowedTools "Bash" --output-format json`, in the background, with a Monitor on the result file. Use the cheapest model that fits (Sonnet 5.6 for mechanical fixes; Opus 5.6 only where judgement decides the result). Name the model by its full id and read `modelUsage` in the result to see what ran: Claude Code before 2.1.354 runs the alias `opus` as Opus 5.5 and caps the 5.6 ids and Fable 5.2 at a 200k context, where a long fhc run dies with "Prompt is too long". On such a version add `[1m]` to the id; its cost figure for `claude-fable-5-2[1m]` is then about 0.3 of list price, so price Fable from the token counts. `fhc --model sonnet` (also `sonnet[1m]`, a `claude-sonnet-*` id, or `opusplan`) runs stock Claude Code by default, not the FreeHand setup (haiku and opus keep it), unless `FHC_STOCK_MODELS` is set otherwise (empty = off; see the README). Without `--model`, fhc decides from the model Claude Code would pick (ANTHROPIC_MODEL, then a settings `model`) and says on stderr where it came from; pass `--model` anyway so the log names it.
 4. Read the diff yourself. Re-run the tests the report names. Plant a failure in the code under test and confirm the new test catches it, as the repo rules require.
    For a reproducing test (one that fails on the base), the plant runs the other way: apply the narrowest real fix and check the test passes. A change that only makes the assertion true (in that run, enlarging the field) proves nothing. Before calling it a bug, re-check the premise yourself against the code, not against the worker's report.
 5. Open the PR from the delegating session, following the project's rules.
@@ -91,9 +91,15 @@ For runs that must not see other files (calibrations, blind reviews): clean `CLA
 
 Append one JSON line per run to this machine's log (local, never committed), at the path `~/.claude/skills/fhc-delegate/arm.sh --log` prints. Fields: date, task, arm, mode (as printed by arm.sh, or `user`), model (the `--model` value only, no notes), setup (`freehand` or `stock`: what fhc really ran, from its stderr line or the run's `setup` file; `null` for arm `stock`), fhc cost and turns from the JSON result, the thread's own cost for the same stretch (`bench/sessions.py` where that machine has it; otherwise write `null` and say it was not measured), wall time, and whether the diff was accepted as is. After about 20 delegations, compare with stock sessions of similar tasks. Until then, report only what the log shows.
 
-## Evidence so far (all measured 2026-12-10, list-price cost, one run each)
+## Evidence so far (list-price cost; details in the README under Measurements)
 
-- Contrast fix (small): fhc $0.30, stock $0.51. Thread's own cost for that stretch: $0.93 (includes work that was not delegation).
-- Fix plus test (medium): fhc $0.545, stock $0.578; neither could run its test (no database).
-- 8 review cases, Opus 5.5, no denied commands: fhc $4.89, stock $5.89; fhc about 22% fewer no-cache tokens; fhc slower (slowest session 127.4 s vs 101.7 s). Catch rate equal (5 of 6 each).
-- Not measured: savings inside a long thread; hand-off overhead on its own; variance across repeats.
+| Work | Model | Quality, fhc vs stock | fhc cost |
+|---|---|---|---|
+| Code review, 24 real commits | Fable 5.2 | 16 of 20 known bugs each | 31% less |
+| Multi-file coding, 40 runs each | Opus 5.5 | 23 vs 24 passed | 52% less |
+| Multi-file coding, 100 runs each | Haiku 5.5 | 43 vs 52 passed, not significant | 41% less |
+| Multi-file coding, 100 runs each | Sonnet 5.5 | 63 vs 74 passed; most of the gap is one task | 64% less, but fhc runs Sonnet as stock by default |
+
+- So reviews and multi-file coding on Fable, Opus and Haiku belong on fhc whenever the checks above hold.
+- Small single tasks (2026-12-10, one run each): a contrast fix cost $0.30 on fhc and $0.51 on stock; a fix plus test $0.545 and $0.578.
+- Not measured: Opus 5.6 and Sonnet 5.6; what delegating saves inside a long thread; the cost of the hand-off itself.
