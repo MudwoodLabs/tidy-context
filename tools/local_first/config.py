@@ -101,8 +101,8 @@ def load(env):
         raise ConfigError(f"{path}: 'gate' must be a command")
     if not isinstance(gate_timeout, NUMBER) or isinstance(gate_timeout, bool):
         raise ConfigError(f"{path}: 'gate_timeout' must be a number")
-    if not gate_timeout > 0:
-        raise ConfigError(f"{path}: 'gate_timeout' must be greater than 0")
+    if not 0 < gate_timeout <= 3600:          # also refuses Infinity and NaN, which json.load accepts
+        raise ConfigError(f"{path}: 'gate_timeout' must be greater than 0 and at most 3600 (seconds)")
     tiers = [_tier(t, i) for i, t in enumerate(raw.get("tiers", []))]
     names = [t["name"] for t in tiers]
     if len(set(names)) != len(names):

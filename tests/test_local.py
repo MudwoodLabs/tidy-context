@@ -44,7 +44,7 @@ def bwrap_problem():
 BWRAP_PROBLEM = bwrap_problem()
 
 DRIVER = '''
-import os, signal, sys
+import os, signal, subprocess, sys
 sys.path.insert(0, %r)
 from local_first import changes, cli
 from local_first.sandbox import BwrapSandbox, run_captured
@@ -109,6 +109,41 @@ if fault == "undo-signal":
         return real_write(root, *a)
     changes.write_change = write_change
 os.replace, changes.deliver, changes.remove_tree = replace, deliver, remove_tree
+
+# HOOK: a real SIGTERM at one exact moment of the command holding "#HOOKED". "fork": after the fork, before Popen()
+# returns. "lock:N": right after the Nth time Popen takes its wait lock, before the try that would release it.
+hook = os.environ.get("HOOK", "")
+def hooked(p):
+    return isinstance(p.args, list) and "#HOOKED" in p.args[-1]
+class SignalLock:
+    def __init__(self, lock, at):
+        self.lock, self.at, self.n = lock, at, 0
+    def acquire(self, *a):
+        got = self.lock.acquire(*a)
+        self.n += got
+        if got and self.n == self.at:
+            signal_me()
+        return got
+    def release(self):
+        self.lock.release()
+    def __enter__(self):
+        self.acquire()
+    def __exit__(self, *a):
+        self.release()
+real_execute = subprocess.Popen._execute_child
+def execute_child(self, *a, **k):
+    real_execute(self, *a, **k)
+    if hooked(self):
+        write_text(os.environ["HOOK_PID"], str(self.pid))
+        if hook == "fork":
+            signal_me()
+        else:
+            self._waitpid_lock = SignalLock(self._waitpid_lock, int(hook.split(":")[1]))
+def write_text(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+if hook:
+    subprocess.Popen._execute_child = execute_child
 
 rc = cli.main(sys.argv[1:], sandbox=Unisolated())
 if fault == "exit-signal" and {signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)} != {signal.SIG_IGN}:
@@ -513,18 +548,122 @@ class GateTests(Base):
                     self.assertTrue(self.gone(int(read(child))), "the gate's child is still running")
                     os.unlink(child)
 
+    def hooked(self, hook, *args, timeout=20):
+        """fhc-local in the test driver, with a SIGTERM at the moment `hook` of the #HOOKED command."""
+        pid = os.path.join(self.tmp, "hooked-pid")
+        if os.path.exists(pid):
+            os.unlink(pid)
+
+        def kill_group():
+            if os.path.exists(pid):
+                try:
+                    os.killpg(int(read(pid)), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.addCleanup(kill_group)
+        try:
+            r = subprocess.run([sys.executable, self.driver, *args], input="task", capture_output=True, text=True,
+                               env=self.env(HOOK=hook, HOOK_PID=pid), cwd=self.wt, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            kill_group()
+            self.fail(f"fhc-local hung ({hook})")
+        self.assertTrue(os.path.exists(pid), "the hooked command never ran")
+        end = time.time() + 10
+        while time.time() < end:                 # killed members stay until whoever adopted them reaps them
+            try:
+                os.killpg(int(read(pid)), 0)
+            except ProcessLookupError:
+                return r
+            time.sleep(0.05)
+        kill_group()
+        self.fail(f"the command's process group is still alive ({hook})")
+
+    HOOKS = ("fork", "lock:1", "lock:2", "lock:3")
+
+    def test_a_signal_inside_popen_neither_hangs_nor_leaves_the_gate(self):
+        self.configure(self.tier("model-a", free_url()), gate="sleep 60 & wait #HOOKED")
+        for hook in self.HOOKS:
+            with self.subTest(hook=hook):
+                r = self.hooked(hook, "--status")
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertIn("interrupted (signal 15) while the gate ran", r.stdout)
+
+    def test_a_signal_inside_popen_neither_hangs_nor_leaves_the_start_command(self):
+        stopped = os.path.join(self.tmp, "stopped")
+        self.configure(self.tier("model-a", free_url(), start="sleep 60 & wait #HOOKED", stop=f"touch {stopped}"))
+        for hook in self.HOOKS:
+            with self.subTest(hook=hook):
+                r = self.hooked(hook, "--check", "sh tests/t.sh", "--worktree", self.wt, "--out", self.out)
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertIn("interrupted", r.stdout)
+                self.assertTrue(os.path.exists(stopped), "the stop command did not run")
+                os.unlink(stopped)
+
+    def test_a_signal_inside_popen_lets_the_stop_command_finish(self):
+        stopped = os.path.join(self.tmp, "stopped")
+        self.configure(self.tier("model-a", free_url(), start="true", start_timeout=1,
+                                 stop=f"sleep 0.3; touch {stopped} #HOOKED"))
+        for hook in self.HOOKS:
+            with self.subTest(hook=hook):
+                r = self.hooked(hook, "--check", "sh tests/t.sh", "--worktree", self.wt, "--out", self.out)
+                self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+                self.assertIn("interrupted", r.stdout)
+                self.assertTrue(os.path.exists(stopped), "the stop command was cut short")
+                os.unlink(stopped)
+
+    def test_an_interrupted_gate_is_reported_as_json(self):
+        self.configure(self.tier("model-a", free_url()), gate="sleep 60 #HOOKED")
+        for args in (["--status", "--json"], ["--check", "false", "--json"]):
+            r = self.hooked("fork", *args)
+            self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+            self.assertEqual(json.loads(r.stdout), {"outcome": "interrupted", "reason": "signal 15"})
+
+    def test_the_gate_is_told_the_real_worktree_path(self):
+        link = os.path.join(self.tmp, "link")
+        os.symlink(self.wt, link)
+        self.configure(self.tier("model-a", free_url()),
+                       gate=f'printf "%s\\n" "$FHC_LOCAL_WORKTREE" >> {self.ran}; exit 1')
+        for args, cwd, want in ((["--check", "false", "--worktree", link], self.main, self.wt),
+                                (["--check", "false"], self.main, self.main),
+                                (["--status", "--worktree", "../link"], self.main, self.wt),
+                                (["--status"], link, self.wt)):
+            with self.subTest(args=args):
+                subprocess.run([sys.executable, LOCAL, *args], input="task", capture_output=True, text=True,
+                               env=self.env(FHC_LOCAL_WORKTREE="inherited"), cwd=cwd, timeout=60)
+                self.assertEqual(read(self.ran), want + "\n")
+                os.unlink(self.ran)
+
+    def test_no_temporary_file_is_off_not_a_crash(self):
+        with mock.patch.object(server_mod.tempfile, "TemporaryFile", side_effect=FileNotFoundError("no temp folder")):
+            self.assertEqual(server_mod.gate("true", 5, self.wt), "the gate could not be started: no temp folder")
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_off_keeps_its_exit_status_when_stdout_cannot_be_written(self):
+        self.configure(self.tier("model-a", free_url()), gate="exit 1")
+        for args in ([], ["--json"]):
+            with open("/dev/full", "w") as full:
+                r = subprocess.run([sys.executable, LOCAL, "--check", "false", *args], stdin=subprocess.DEVNULL,
+                                   stdout=full, stderr=subprocess.PIPE, text=True, env=self.env(), cwd=self.wt,
+                                   timeout=60)
+            self.assertEqual(r.returncode, 3, (args, r.stderr))
+
     def test_bad_gate_settings_are_refused(self):
         tier = self.tier("model-a", free_url())
         for top, word in (({"gate": ""}, "'gate'"), ({"gate": "  "}, "'gate'"), ({"gate": None}, "'gate'"),
                           ({"gate": ["true"]}, "'gate'"), ({"gate_timeout": 0}, "greater than 0"),
                           ({"gate_timeout": -1}, "greater than 0"), ({"gate_timeout": "5"}, "'gate_timeout'"),
-                          ({"gate_timeout": True}, "'gate_timeout'"), ({"gates": "true"}, "gates")):
+                          ({"gate_timeout": True}, "'gate_timeout'"), ({"gates": "true"}, "gates"),
+                          ({"gate_timeout": 3601}, "at most 3600"), ({"gate_timeout": 10 ** 400}, "at most 3600"),
+                          ({"gate_timeout": float("inf")}, "at most 3600"),
+                          ({"gate_timeout": float("nan")}, "at most 3600")):
             self.configure(tier, **top)
             r = self.cli("--status")
             self.assertEqual(r.returncode, 2, (top, r.stdout))
             self.assertIn(word, r.stderr)
         self.configure(tier, gate="true")
         self.assertEqual(config.load(self.env())[0]["gate_timeout"], 20)
+        self.configure(tier, gate="true", gate_timeout=3600)
+        self.assertEqual(config.load(self.env())[0]["gate_timeout"], 3600)
 
 
 class LadderTests(Base):

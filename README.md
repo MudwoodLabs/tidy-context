@@ -463,12 +463,14 @@ the check needs (a virtualenv, `node_modules`) has to lie outside the worktree a
 
 An optional top-level `gate` lets something outside decide whether local models may be used now, for example a remote
 switch, a reservation or a list of allowed repositories: `"gate": "my-gate-script", "gate_timeout": 20`. It is a shell
-command, run like `start`: outside the sandbox and from `/`, so it cannot learn the worktree from its working folder
-(it does get fhc-local's environment). When local-first is turned on, it runs once per run, before the check and every
-tier, also when a server is already up, and `--status` runs it too. `FHC_LOCAL=1` does not skip it; when `FHC_LOCAL=0`
-or `enabled` leaves local-first off, it is not run. Exit 0 goes on. Any other exit, no result within `gate_timeout`
-seconds (default 20; its process group is killed) or a command that cannot start means off: `--status` prints `off`, a
-run exits 3 and writes no result, and the output has the first line of what the command printed (at most 200 characters).
+command, run like `start`: outside the sandbox and from `/`. It gets fhc-local's environment plus
+`FHC_LOCAL_WORKTREE`, the real path of `--worktree` (without that option, of the current folder; with `--status`
+too). The gate runs before fhc-local checks that this is a git worktree. When local-first is turned on, it runs once
+per run, before the check and every tier, also when a server is already up, and `--status` runs it too.
+`FHC_LOCAL=1` does not skip it; when `FHC_LOCAL=0` or `enabled` leaves local-first off, it is not run. Exit 0 goes on.
+Any other exit, no result within `gate_timeout` seconds (default 20, at most 3600; its process group is killed) or a
+command that cannot start means off: `--status` prints `off`, a run exits 3 and writes no result, and the output has
+the first line of what the command printed (at most 200 characters).
 
 | Tier field | Default | |
 |---|---|---|

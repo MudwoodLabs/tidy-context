@@ -174,7 +174,8 @@ class Run:
         """The change set that passed, or None. Every server this run started is stopped when it returns or raises."""
         feedback, passed = None, None
         for tier in self.cfg["tiers"]:
-            server = Server(tier, os.path.join(self.out, f"server-{tier['name']}.log"))
+            server = Server(tier, os.path.join(self.out, f"server-{tier['name']}.log"),
+                            self.signals)
             try:
                 why = server.ready()
                 if why:

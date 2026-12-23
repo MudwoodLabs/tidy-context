@@ -12,7 +12,8 @@ to it are dropped. It never calls Claude: when the local tries fail, the caller 
 
 OFF by default. Config: $FHC_LOCAL_CONFIG, else ~/.config/fhc-delegate/local.json ("enabled": true and "tiers").
 FHC_LOCAL=1 or 0 overrides "enabled" for one run. A "gate" command in the config is run once per run, and by --status,
-when local-first is turned on: any result but exit 0 within "gate_timeout" seconds (default 20) means off.
+when local-first is turned on: any result but exit 0 within "gate_timeout" seconds (default 20, at most 3600) means
+off. It finds the real path of DIR in FHC_LOCAL_WORKTREE.
 
 Exit status:
   0  fixed: the change is in DIR, unstaged, HEAD unmoved
@@ -90,15 +91,16 @@ def show(text):
         sys.stdout = open(os.devnull, "w")
 
 
-def ask_gate(cfg):
+def ask_gate(cfg, worktree):
     """None to go on, else why the gate says off. A signal while it runs raises ladder.Interrupted, after the gate's
     process group is killed."""
     if not cfg["gate"]:
         return None
     before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
-    ladder.Signals()
     try:
-        return server.gate(cfg["gate"], cfg["gate_timeout"])
+        signals = ladder.Signals()
+        with signals.deferred():
+            return server.gate(cfg["gate"], cfg["gate_timeout"], worktree, signals.check)
     finally:
         for s, handler in before.items():
             signal.signal(s, handler)
@@ -106,7 +108,7 @@ def ask_gate(cfg):
 
 def off(args, reason):
     if args.json:
-        print(json.dumps({"outcome": "off", "reason": reason}))
+        show(json.dumps({"outcome": "off", "reason": reason}))
     else:
         show(f"LOCAL: off ({reason}); nothing was done")
     return 3
@@ -133,9 +135,12 @@ def main(argv, sandbox=None):
             ap.error("--check 'CMD' is required")
     if on:
         try:
-            refused = ask_gate(cfg)
+            refused = ask_gate(cfg, args.worktree)
         except ladder.Interrupted as e:
-            show(f"LOCAL: interrupted (signal {e.args[0]}) while the gate ran; nothing was done")
+            if args.json:
+                show(json.dumps({"outcome": "interrupted", "reason": f"signal {e.args[0]}"}))
+            else:
+                show(f"LOCAL: interrupted (signal {e.args[0]}) while the gate ran; nothing was done")
             return ladder.EXIT["interrupted"]
         if refused:
             on, reason = False, refused
