@@ -25,7 +25,7 @@ ROOT = os.path.dirname(TESTS)
 TOOLS = os.path.join(ROOT, "tools")
 LOCAL = os.path.join(TOOLS, "fhc-local")
 sys.path.insert(0, TOOLS)
-from local_first import agent, changes, server as server_mod  # noqa: E402
+from local_first import agent, changes, sandbox as sandbox_mod, server as server_mod  # noqa: E402
 from local_first.filetools import Tools  # noqa: E402
 from local_first.sandbox import BwrapSandbox, run_captured  # noqa: E402
 from local_first.worktree import Worktree  # noqa: E402
@@ -998,7 +998,45 @@ class FixTests(Base):
         r = self.run_local()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(r.result["git_runs"], ["githooks/pre-commit", "s/clean.sh"])
-        self.assertIn("WARNING: git can run these changed files", r.stdout)
+        self.assertIn("WARNING: git may run these files", r.stdout)
+
+    def test_git_may_run_what_a_command_names_in_any_spelling(self):
+        write(os.path.join(self.wt, "s", "clean.py"), "cat\n")
+        self.commit()
+        tree = Worktree(self.wt)
+        tree.preflight()
+        for key, command in (("filter.f.clean", "sh -c 'python3 s/clean.py %f'"),
+                             ("filter.f.smudge", "cd s && python3 clean.py"), ("filter.f.process", "cat|./s/clean.py;"),
+                             ("filter.f.clean", "./s/clean.py<&0|cat"), ("diff.external", "sh s/clean.py"),
+                             ("diff.d.textconv", "sh s/clean.py"), ("diff.d.command", "sh s/clean.py"),
+                             ("core.fsmonitor", "s/clean.py")):
+            with self.subTest(key=key, command=command):
+                self.git(self.main, "config", key, command)
+                self.assertEqual(tree.run_by_git(["s/clean.py", "app.txt"]), ["s/clean.py"])
+                self.git(self.main, "config", "--unset", key)
+        self.assertEqual(tree.run_by_git(["s/clean.py"]), [])
+
+    def test_git_may_run_what_links_in_the_hooks_folder_lead_to(self):
+        for rel in ("tools/hk/post-commit", "s/pc", "s/impl.py"):
+            write(os.path.join(self.wt, rel), "true\n")
+        os.symlink("tools/hk", os.path.join(self.wt, "githooks"))
+        os.mkdir(os.path.join(self.wt, "other"))
+        os.symlink("../s/pc", os.path.join(self.wt, "other", "pre-commit"))
+        os.symlink("impl.py", os.path.join(self.wt, "s", "run"))
+        self.commit()
+        alias = os.path.join(self.tmp, "alias")
+        os.symlink(self.wt, alias)
+        tree = Worktree(self.wt)
+        tree.preflight()
+        everything_changed = ["app.txt", "s/impl.py", "s/pc", "tools/hk/post-commit"]
+        for hooks, want in (("githooks", ["tools/hk/post-commit"]), (os.path.join(alias, "tools", "hk"), ["tools/hk/post-commit"]),
+                            ("other", ["s/pc"])):
+            with self.subTest(hooks):
+                self.git(self.main, "config", "core.hooksPath", hooks)
+                self.assertEqual(tree.run_by_git(everything_changed), want)
+        self.git(self.main, "config", "--unset", "core.hooksPath")
+        self.git(self.main, "config", "filter.f.clean", "s/run")      # a command that names a link
+        self.assertEqual(tree.run_by_git(everything_changed), ["s/impl.py"])
 
     def test_new_files_get_the_users_umask(self):
         self.configure(self.tier("model-a", self.fake(call("write_file", path="new.txt", content="x"), FIX, DONE)))
@@ -1045,6 +1083,26 @@ class FaultTests(Base):
         self.assertEqual((r.returncode, r.result["outcome"]), (4, "error"), r.stdout + r.stderr)
         self.assertIn("the worktree: PARTLY WRITTEN", r.stdout)
         self.assertIn("planted too", r.stdout)
+
+    def test_a_partly_written_worktree_still_gets_the_git_warning(self):
+        write(os.path.join(self.wt, "s", "clean.sh"), "cat\n")
+        self.commit()
+        self.git(self.main, "config", "filter.f.clean", "sh ./s/clean.sh")
+        edit = call("run_command", cmd="echo x >> s/clean.sh")
+        r, _ = self.faulty("undo-error", edit, FIX, DONE)
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("PARTLY WRITTEN", r.stdout)
+        self.assertIn("WARNING: git may run these files of the change", r.stdout)
+        self.assertIn("s/clean.sh. Read the saved diff", r.stdout)
+        self.assertIn("diff of the last try: ", r.stdout)
+
+    def test_a_change_that_was_put_back_gets_no_git_warning(self):
+        write(os.path.join(self.wt, "s", "clean.sh"), "cat\n")
+        self.commit()
+        self.git(self.main, "config", "filter.f.clean", "sh ./s/clean.sh")
+        r, _ = self.faulty("write-error", call("run_command", cmd="echo x >> s/clean.sh"), FIX, DONE)
+        self.assertEqual((r.returncode, r.result["git_runs"]), (4, []), r.stdout + r.stderr)
+        self.assertNotIn("WARNING", r.stdout)
 
     def test_a_signal_right_after_a_write_is_undone_with_the_rest(self):
         r, _ = self.faulty("write-signal-after", call("write_file", path="new/z.txt", content="x"), FIX, DONE)
@@ -1149,6 +1207,16 @@ class SandboxTests(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         seen = a.requests[1]["messages"][-1]["content"]
         self.assertIn("from-mytool\none two", seen)
+
+    def test_a_bind_that_is_a_link_into_scratch_is_not_called_hidden(self):
+        scratch, link = os.path.join(self.tmp, "scr"), os.path.join(self.tmp, "opt", "venv")
+        os.makedirs(os.path.join(scratch, "venv"))
+        os.mkdir(os.path.dirname(link))
+        os.symlink(os.path.join(scratch, "venv"), link)
+        with mock.patch.object(sandbox_mod, "SCRATCH", scratch):
+            refuse = lambda p: BwrapSandbox().refuse_binds(self.wt, self.main + "/.git", {"ro_binds": [p]}, self.home)
+            self.assertIsNone(refuse(link))
+            self.assertIn("hidden", refuse(os.path.join(scratch, "venv")))
 
     def test_binds_that_would_show_git_data_or_home_are_refused(self):
         for bind, word in ((self.main, "git data"), (os.path.join(self.main, ".git", "objects"), "git data"),
@@ -1408,6 +1476,78 @@ class ChangesTests(Base):
         self.assertEqual(found.changes, {"d/one": None})
         self.assertEqual([p for p, _ in found.dropped], ["d", "d/two"])
 
+    def left_out_copy(self, script, *protect):
+        """(deleted paths, kept paths) after `script` in a fresh copy."""
+        shutil.rmtree(self.copy)
+        self.copy = self.originals.fresh(self.copy)
+        self.sh(script)
+        found = self.collect(*protect)
+        return ({p for p, c in found.changes.items() if c is None},
+                {p for p, why in found.dropped if why.startswith("kept: ")})
+
+    def test_a_deletion_stays_a_deletion_when_it_is_no_rename_to_a_left_out_name(self):
+        write(os.path.join(self.wt, "src", "a.py"), "code\n")
+        write(os.path.join(self.wt, "pkg", "__init__.py"), "")
+        self.rebase()
+        for why, script, deleted in (
+                ("copied to a build folder, then renamed",
+                 "mkdir -p ignored/lib; cp src/a.py ignored/lib/a.py; mv src/a.py src/b.py", {"src/a.py"}),
+                ("an empty file, and some left-out empty file", "mkdir ignored; : > ignored/x; rm -r pkg",
+                 {"pkg/__init__.py"}),
+                ("backed up, then replaced with a package",
+                 "mkdir ignored; cp src/a.py ignored/a.py.bak; mkdir src/a; mv src/a.py src/a/__init__.py", {"src/a.py"})):
+            with self.subTest(why):
+                self.assertEqual(self.left_out_copy(script), (deleted, set()))
+
+    def test_one_left_out_file_keeps_one_file_the_one_of_its_name_first(self):
+        for name in ("x/one.js", "x/two.js"):
+            write(os.path.join(self.wt, name), "same\n")
+        self.rebase()
+        self.assertEqual(self.left_out_copy("mkdir ignored; cp x/two.js ignored/two.js; rm -r x"),
+                         ({"x/one.js"}, {"x/two.js"}))
+        self.assertEqual(self.left_out_copy("mkdir ignored; cp x/two.js ignored/other; rm -r x"),
+                         ({"x/two.js"}, {"x/one.js"}))
+        self.assertEqual(self.left_out_copy("mkdir ignored; cp x/two.js ignored/p; cp x/two.js ignored/q; rm -r x"),
+                         (set(), {"x/one.js", "x/two.js"}))
+
+    def test_one_left_out_file_does_not_keep_two_files_of_its_name(self):
+        for name in ("x/one.js", "y/one.js"):
+            write(os.path.join(self.wt, name), "same\n")
+        self.rebase()
+        self.assertEqual(self.left_out_copy("mkdir ignored; cp x/one.js ignored/one.js; rm -r x y"),
+                         ({"y/one.js"}, {"x/one.js"}))
+
+    def test_a_file_moved_into_a_protected_folder_stays(self):
+        self.assertEqual(self.left_out_copy("mv gone tests/gone", "tests"), (set(), {"gone"}))
+
+    def test_left_out_files_are_hashed_once_and_only_so_far(self):
+        write(os.path.join(self.wt, "big"), "B" * 100)
+        self.rebase()
+        script = "mkdir ignored; mv big ignored/big; for i in 1 2 3 4 5; do ln ignored/big ignored/$i; done"
+        seen, real = [], changes.digest
+        with mock.patch.object(changes, "digest", lambda p, *a: seen.append(p) or real(p, *a)):
+            self.assertEqual(self.left_out_copy(script), (set(), {"big"}))
+        self.assertEqual(len([p for p in seen if "/ignored/" in p]), 1)
+        with mock.patch.object(changes, "MAX_HASH", 99):
+            self.assertEqual(self.left_out_copy(script), ({"big"}, set()))
+        with mock.patch.object(changes, "MAX_HASH", 100):
+            self.assertEqual(self.left_out_copy(script), (set(), {"big"}))
+
+    def test_a_folder_replaced_by_a_link_to_the_same_files_is_put_back(self):
+        for name, text in (("e/one", "1\n"), ("e/two", "2\n")):     # the link's target looks like the old folder
+            write(os.path.join(self.wt, name), text)
+        self.rebase()
+        self.sh("rm -r d; ln -s e d")
+        found, before = self.collect(), self.state()
+
+        def step():
+            if os.path.islink(os.path.join(self.wt, "d")):
+                raise Stop
+
+        with self.assertRaises(Stop):
+            changes.deliver(self.wt, found.changes, self.originals, step)
+        self.assertEqual({k: v[:2] for k, v in self.state()[0].items()}, {k: v[:2] for k, v in before[0].items()})
+
     def test_a_link_that_becomes_a_folder_is_delivered_and_undone(self):
         write(os.path.join(self.wt, "lib", "x"), "1\n")
         os.symlink("lib", os.path.join(self.wt, "a"))
@@ -1569,6 +1709,16 @@ class FileToolTests(unittest.TestCase):
                                                                   "new_string": new}))
             with open(path, "rb") as f:
                 self.assertEqual(f.read(), want)
+
+    def test_edit_file_in_a_file_with_both_line_endings(self):
+        path = os.path.join(self.root, "mixed.txt")
+        with open(path, "wb") as f:
+            f.write(b"a\r\nb\r\nc\nd\n")
+        for old, new in (("a\nb", "A\nB"), ("c\nd", "C\nD")):     # found only with CRLF; found as written
+            self.assertIn("edited", self.tools.call("edit_file", {"path": "mixed.txt", "old_string": old,
+                                                                  "new_string": new}))
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"A\r\nB\r\nC\nD\n")
 
     def test_a_failed_write_leaves_the_file_alone(self):
         for name, args in (("write_file", {"path": "a.txt", "content": "x\udc80"}),

@@ -418,9 +418,11 @@ already written are put back, your edit stays, and a file you changed after it w
 
 Not taken over, and named in the output (the first 10): changes to `--protect` paths (relative to the worktree), to
 `.gitattributes`, `.gitmodules` and `.gitignore` files, `.git` entries, symlinks that lead out of the tree, anything
-that is not a file or symlink, file contents over 10 MB, and new files that your ignore rules ignore. When a tracked
-file is gone and a file that was left out has the same content (a rename to such a name), the tracked file stays; a
-file that was renamed **and** edited is not recognised, so read the list. Empty folders and modes other than the
+that is not a file or symlink, file contents over 10 MB, and new files that your ignore rules ignore. A tracked file
+that is gone is taken for a rename to such a name, and stays, when it is not empty, no new file that is delivered has
+its content, and a new file that was left out does (one of those keeps one file at most; the same file name is
+preferred). A copy that is left out, say in a build folder, can therefore keep a file the model meant to delete. A file
+that was renamed **and** edited is not recognised, and at most 500 MB of left-out files are compared, so read the list. Empty folders and modes other than the
 executable bit are not taken over either. A try that changes more than 2000 files or 50 MB fails. If an ignored file or
 an empty folder of yours is where the fix needs something else, nothing is written and the output names it.
 
@@ -477,8 +479,10 @@ fails too.
 Limits: the check runs the model's code, which can do what any code in that process can, so read the diff. Read the
 saved `diff.patch`, **before** you run the code or any git command in the worktree: git runs hooks (at `git commit`) and
 filters (even at `git diff` or `git status`) outside any sandbox, and if they are scripts of the repository it runs the
-model's version of them. The output warns when a delivered file is below `core.hooksPath` or named in a filter, diff or
-fsmonitor command; it does not see a script that such a hook or command calls in turn. `--protect` the whole test
+model's version of them. The output warns when a delivered file is below `core.hooksPath` (as written or resolved), is
+where a tracked link there leads, or has a file name that stands anywhere in a filter, diff or fsmonitor command (so it
+can warn without cause). It does not see a script that a hook or command reaches without that name: one it calls in
+turn, imports as a module or finds by a pattern. `--protect` the whole test
 folder, not only the test file: a new file beside it can shadow it (`t/test_x/__init__.py` over `t/test_x.py`). A command
 can write files of up to 1 GiB each; the number of files, the disk space they take together, memory and processes are
 not limited. Worktrees with submodules, nested repositories, or files marked `skip-worktree` (sparse checkouts) or

@@ -203,12 +203,18 @@ class Run:
         if why:
             raise changes.WorktreeChanged(why)
         runs = self.wt.run_by_git(change_set)
+        self.result["git_runs"] = runs[:200]     # before the write: a partly written worktree needs the warning too
         with self.signals.deferred():
             try:
                 changes.deliver(self.wt.root, change_set, self.originals, self.signals.check)
+            except changes.RollbackFailed:
+                raise
+            except BaseException:            # nothing of the change is left in the worktree
+                self.result["git_runs"] = []
+                raise
             finally:                         # written, put back or not: a signal that comes now must not replace that
                 self.signals.shield()
-            self.result.update(outcome="fixed", worktree="fixed", git_runs=runs[:200])
+            self.result.update(outcome="fixed", worktree="fixed")
 
     def one_try(self, tier, attempt, task, check, feedback):
         """(change set or None, feedback for the next try)."""

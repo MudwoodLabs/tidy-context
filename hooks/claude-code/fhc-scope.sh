@@ -91,6 +91,8 @@ fhc_guarded() { # $1 = directory
 # fhc may carry a path. fhc-local is no launch here: the command does not show whether it was off or busy (_FHC_LOCAL_RAN).
 # fhc_local_call COMMAND: the same statuses, for a call of fhc-local at a command position (not with --status or
 # --help). What is listed under "Not seen" below holds for it too, and `python3 tools/fhc-local` is not seen either.
+# Counted although no model may have worked (accepted, both contrived): an array assignment that names it
+# (a=(fhc-local x); cat log), and `fhc-local ... || cat old/result.json`, where an old result counts for an off run.
 # Not seen (status 1): a launch
 #   - inside a script or a function defined elsewhere, or through an alias or a variable ($F -p x);
 #   - behind another program (ssh host 'fhc -p x', xargs fhc -p, python3 -c);

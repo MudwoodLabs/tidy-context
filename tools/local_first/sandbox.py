@@ -121,9 +121,10 @@ class BwrapSandbox:
         if any(_within(common, os.path.realpath(d)) for d in SYSTEM_DIRS):
             return "the main repository's git data is inside a folder the sandbox shows"
         for p in repo.get("ro_binds", []):
-            for real in {os.path.realpath(p), os.path.normpath(p)}:
-                if _within(real, SCRATCH) or _within(SCRATCH, os.path.normpath(p)):
-                    return f"ro_binds entry {p} would be hidden by the sandbox's {SCRATCH}"
+            at = os.path.normpath(p)                  # where it is mounted: what a link there points to does not matter
+            if _within(at, SCRATCH) or _within(SCRATCH, at):
+                return f"ro_binds entry {p} would be hidden by the sandbox's {SCRATCH}"
+            for real in {os.path.realpath(p), at}:
                 if _within(common, real) or _within(real, common):
                     return f"ro_binds entry {p} would show the main repository's git data"
                 if _within(home, real):

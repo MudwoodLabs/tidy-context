@@ -2,7 +2,6 @@
 even to the index (GIT_OPTIONAL_LOCKS=0), and nothing a model wrote is in it while git runs."""
 import os
 import re
-import shlex
 import subprocess
 
 GIT_TIMEOUT = 120
@@ -82,25 +81,37 @@ class Worktree:
         return self.dirty()
 
     def run_by_git(self, paths):
-        """Which of `paths` this repository's git may run by itself, outside the sandbox: those below core.hooksPath,
-        and those that are a word of a configured filter, diff or fsmonitor command. A script that such a command or
-        hook calls in turn is not seen."""
+        """Which of `paths` this repository's git may run by itself, outside the sandbox. It errs towards naming: those
+        at or below core.hooksPath (as written or resolved), those a tracked link there leads to, and those whose file
+        name stands anywhere in a configured filter, diff or fsmonitor command (and where a tracked link named there
+        leads). A script that a command or hook reaches without its name is not seen."""
         def config(*args):
             return self.git("config", *args, ok=(0, 1))
 
         hooks = os.fsdecode(config("--type=path", "--get", "core.hooksPath")).rstrip("\n")
-        hooks = hooks and os.path.normpath(os.path.join(self.root, hooks))
-        named = set()
-        for entry in items(config("-z", "--get-regexp", r"^(filter\..*\.(clean|smudge|process)|"
-                                  r"diff\..*\.(command|textconv)|diff\.external|core\.fsmonitor)$")):
-            command = entry.partition("\n")[2]
-            try:
-                words = shlex.split(command)
-            except ValueError:
-                words = command.split()
-            named.update(os.path.normpath(os.path.join(self.root, w)) for w in words)
-        full = {p: os.path.join(self.root, p) for p in sorted(paths)}
-        return [p for p, f in full.items() if f in named or hooks and (f + "/").startswith(hooks + "/")]
+        commands = [entry.partition("\n")[2] for entry in items(config(
+            "-z", "--get-regexp", r"^(filter\..*\.(clean|smudge|process)|diff\..*\.(command|textconv)|diff\.external|"
+                                  r"core\.fsmonitor)$"))]
+        roots = set()
+        if hooks:
+            hooks = os.path.join(self.root, hooks)
+            roots = {os.path.normpath(hooks), os.path.realpath(hooks)}
+
+        def runs(full):
+            return (any((f + "/").startswith(r.rstrip("/") + "/") for f in (full, os.path.realpath(full)) for r in roots)
+                    or any(os.path.basename(full) in c for c in commands))
+
+        links = {f for f in (os.path.join(self.root, p) for p in self.tracked) if os.path.islink(f)}
+        while more := [f for f in links if runs(f)]:
+            for f in more:
+                links.remove(f)
+                for _ in range(40):
+                    if not os.path.islink(f):
+                        break
+                    f = os.path.normpath(os.path.join(os.path.dirname(f), os.readlink(f)))
+                    roots.add(f)
+                roots.add(os.path.realpath(f))
+        return [p for p in sorted(paths) if runs(os.path.join(self.root, p))]
 
     def ignored(self, paths):
         """Which of `paths` this repository's ignore rules (as they are in the user's worktree) ignore."""

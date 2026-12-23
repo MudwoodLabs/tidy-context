@@ -14,6 +14,7 @@ from collections import namedtuple
 from .worktree import Refuse, git, is_git_name
 
 MAX_FILE, MAX_TOTAL, MAX_CHANGES, MAX_SCAN = 10_000_000, 50_000_000, 2000, 200_000
+MAX_HASH = 500_000_000                    # bytes read to find where a deleted file went
 SPECIAL = (".gitattributes", ".gitmodules", ".gitignore")     # they change what git does with other files
 UMASK = os.umask(0o077)
 os.umask(UMASK)
@@ -186,27 +187,58 @@ def leaves_tree(rel, target):
     return target.startswith("/") or ".." in parts[up:] or up > rel.count("/")
 
 
-def by_content(root, files, sizes):
-    """{(kind, content): path} of the links, and of the regular files that have one of these sizes."""
+def by_content(root, files, sizes, names, cache):
+    """{(kind, content): [paths]} of the links, and of the regular files that have one of these sizes. An inode is
+    hashed once, and at most MAX_HASH bytes are hashed in all (`cache` holds both across calls), files with one of
+    `names` first: what lies past that matches nothing."""
     index = {}
-    for rel, st in sorted(files.items()):
+    for rel, st in sorted(files.items(), key=lambda x: (os.path.basename(x[0]) not in names, x[0])):
         full = os.path.join(root, rel)
         try:
             if stat.S_ISLNK(st.st_mode):
-                index.setdefault(("link", os.readlink(full)), rel)
+                index.setdefault(("link", os.readlink(full)), []).append(rel)
             elif stat.S_ISREG(st.st_mode) and st.st_size in sizes:
-                index.setdefault(("file", digest(full)), rel)
+                inode = (st.st_dev, st.st_ino)
+                if inode not in cache:
+                    if cache.get("bytes", 0) + st.st_size > MAX_HASH:
+                        continue
+                    cache["bytes"] = cache.get("bytes", 0) + st.st_size
+                    cache[inode] = digest(full)
+                index.setdefault(("file", cache[inode]), []).append(rel)
         except OSError:
             pass
     return index
+
+
+def pair(gone, index):
+    """[(deleted path, left-out path)] of the same content, `gone` being {deleted path: (kind, content)}. A left-out
+    path is used once; first those with the deleted file's name."""
+    named = {}
+    for key, paths in index.items():
+        for p in paths:
+            named.setdefault((key, os.path.basename(p)), []).append(p)
+    out, used = {}, set()
+    for rel, key in gone.items():
+        same = named.get((key, os.path.basename(rel)))
+        if same:
+            out[rel] = same.pop(0)
+            used.add(out[rel])
+    rest = {key: iter(paths) for key, paths in index.items()}
+    for rel, key in gone.items():
+        if rel not in out:
+            other = next((p for p in rest.get(key, ()) if p not in used), None)
+            if other:
+                out[rel] = other
+    return sorted(out.items())
 
 
 def collect(root, originals, protect, ignored):
     """The changes between the originals and the copy at `root`. ignored(paths) -> those the repository ignores; it is
     asked about new files only, because a tracked file is never ignored.
 
-    A tracked file is deleted only when it is gone from a folder that could be read, and no file that was left out has
-    its content: a rename whose new name is left out keeps the old one."""
+    A tracked file is deleted only when it is gone from a folder that could be read, and not taken for a rename to a
+    name that is left out. It is taken for one, and kept, when it is not empty, no new file of the change set has its
+    content, and a new file that was left out does; each of those keeps one file at most."""
     manifest = originals.manifest
     found, hidden, dropped, unseen = scan(root, MAX_SCAN + 2 * len(manifest), {a for r in manifest for a in ancestors(r)})
     new = [rel for rel in found if rel not in manifest]
@@ -246,6 +278,9 @@ def collect(root, originals, protect, ignored):
                 raise TooMuch(f"the changed files hold more than {MAX_TOTAL} bytes")
             with open_regular(full) as f:
                 changes[rel] = Change("file", bool(st.st_mode & 0o100), f.read(MAX_FILE))
+    arrives = {rel: (c.kind, c.data if c.kind == "link" else hashlib.sha256(c.data).hexdigest())
+               for rel, c in changes.items() if c and rel not in manifest}
+    used, cache = set(), {}         # left-out files that already keep one; hashes
     while True:                     # keeping a file can put it in the way of another, which is then left out
         # A file cannot stand where a folder still holds files, e.g. protected ones whose deletion was dropped.
         final = (set(manifest) | set(changes)) - {rel for rel, c in changes.items() if c is None}
@@ -253,15 +288,20 @@ def collect(root, originals, protect, ignored):
         for rel in [r for r, c in changes.items() if c and (r in folders or final.intersection(ancestors(r)))]:
             del changes[rel]
             dropped.append((rel, "in the way of a file that stays"))
-        gone = [rel for rel, c in changes.items() if c is None]
+        delivered = {arrives[rel] for rel in changes if rel in arrives}
+        gone = {rel: (manifest[rel].kind, manifest[rel].digest) for rel, c in changes.items()
+                if c is None and (manifest[rel].kind == "link" or manifest[rel].size)
+                and (manifest[rel].kind, manifest[rel].digest) not in delivered}
         if not gone:
             break
         left = dict(hidden)
         left.update((r, found[r]) for r in [*skip, *touched, *(p for p, _ in dropped)] if r in found)
-        index = by_content(root, left, {manifest[r].size for r in gone})
-        kept = [(r, index[k]) for r in gone if (k := (manifest[r].kind, manifest[r].digest)) in index]
+        left = {r: st for r, st in left.items() if r not in manifest and r not in used}
+        kept = pair(gone, by_content(root, left, {manifest[r].size for r in gone},
+                                     {os.path.basename(r) for r in gone}, cache))
         if not kept:
             break
+        used.update(other for _, other in kept)
         for rel, other in kept:
             del changes[rel]
             dropped.append((rel, f"kept: a file with the same content, {other}, was left out"))

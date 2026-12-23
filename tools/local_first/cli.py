@@ -68,7 +68,7 @@ def summary(r):
     else:
         lines.append(f"  the worktree: {r['worktree']}")
     if r.get("git_runs"):
-        lines.append(f"  WARNING: git can run these changed files by itself, outside the sandbox (hooks, filters): "
+        lines.append(f"  WARNING: git may run these files of the change by itself, outside the sandbox (hooks, filters): "
                      f"{', '.join(r['git_runs'][:10])}. Read the saved diff before any git command here")
     if r.get("diff"):
         lines.append(f"  {'diff' if r['outcome'] == 'fixed' else 'diff of the last try'}: {r['diff']}")
