@@ -41,6 +41,21 @@ The user sets the mode, in this order of precedence:
 
 Modes: `fhc` (always delegate; the default), `stock` (never delegate), `random` (opt-in, for benchmarks only: a fair coin per task, so the logged runs are an unbiased sample). Anything else makes the script exit 2; do not guess, ask the user. If the user names an arm for a task in words, use it and log mode=`user`.
 
+## Local models first (experimental, off by default)
+
+`fhc-local` lets a local model server try a small fix before fhc. It never calls Claude. Use it only when all of these hold: the arm is `fhc`; `fhc-local --status` prints `on`; and the task is a small, clear coding fix with a test that proves it. Reviews, analysis, larger or multi-part work, high-risk paths, and anything needing the network or a service the sandbox lacks go straight to fhc.
+
+1. In a fresh linked worktree, write the failing test first where practical and commit it there. The worktree must be clean.
+2. `fhc-local --check 'CMD' --protect TEST-FOLDER < task.md`. Protect the whole test folder, not only the test file: a new file beside it can shadow it. CMD must fail on the unchanged files; fhc-local runs it there itself. The model and CMD work on a private copy of the tracked files, in a sandbox without network: ignored files (a virtualenv, `node_modules`) are not there unless the config mounts them from outside the worktree. If the test guard refuses a CMD such as `cd a && pytest`, put `FHC_ARM=stock` in front of `fhc-local`; the arm is still `fhc`.
+3. By exit status:
+   - **0** fixed: the change is in the worktree, not staged. First read the saved `diff.patch` (the path is in the output), before running any git command there or the code: git hooks (`git commit`) and filters (even `git diff`, `git status`) run scripts of the repository outside any sandbox, and a `WARNING:` line names the delivered files it can tell they may run (it can miss some, and warn without cause). Then look at the "dropped" lines and re-run the tests yourself (step 4 of "How to run it"). In the trials the slips were at the edges: look for short or empty inputs, hidden error causes, and comments that claim more than the code does.
+   - **1** not fixed; nothing was written to the worktree. Send the task to `fhc --model claude-sonnet-5-6`, with the output in the `last check output` file it names. If it says the worktree was changed during the run, read what changed first; if it says `in the way`, an ignored file or empty folder it names blocks the fix. In both cases the diff that passed is saved.
+   - **2** fix the call.
+   - **3** (off or busy) go straight to fhc.
+   - **4** the run did not finish (an internal error or a signal). Read the reason. If the output says `PARTLY WRITTEN` or has a `WARNING:` line, read the saved diff before any git command there, `git status` included; otherwise check `git status` before anything else. Do not count it as a failed try.
+
+Marker: `Ran on: fhc-local (mode fhc) · <tier> · try 1 · $0 · 312 s` (tier, try and seconds from its output). After a fallback, the usual fhc marker with ` · after local: failed`. Log line: arm `local`, model = the tier name, cost 0, plus `local_result` (the `outcome` in result.json). No marker and no log line for a run that was off, busy or refused: nothing was delegated.
+
 ## Show which arm ran (visible in any Claude Code front end)
 
 End the reply for every task that went through "Choose the arm" with one marker line, as plain text on its own line, so it shows in the desktop app, the terminal and the VS Code panel alike:

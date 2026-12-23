@@ -7,7 +7,8 @@ report, default ~/.local/share/fhc-delegate/audit-YYYY-MM-DD.md.
 
 Per session (one transcript file), main chain only (lines with isSidechain are skipped):
   hands-on   tool_use blocks named Bash, Read, Grep, Glob, Edit or Write
-  fhc runs   Bash commands that start fhc with -p (`fhc ... -p`, any path to fhc) or call fhc-sub
+  fhc runs   Bash commands that start fhc with -p (`fhc ... -p`, any path to fhc) or call fhc-sub, and those that call
+             fhc-local (fhc_local_call in fhc-scope.sh) and whose output says that a local model worked on the task (not when it was off or busy)
   agents     tool_use blocks named Agent or Task
   ran-on     lines starting "Ran on:" (optionally bold) in assistant text and in the message of send_message /
              post_message tool inputs
@@ -24,6 +25,9 @@ import argparse, collections, datetime as dt, glob, json, os, re, subprocess, sy
 HANDS = {"Bash", "Read", "Grep", "Glob", "Edit", "Write"}
 AGENTS = {"Agent", "Task"}
 FHC_RE = re.compile(r"(?:^|[\s;&|(`])(?:[^\s;&|()`]*/)?fhc(?![\w.-])[^;&|\n]*?\s-p(?![\w-])|(?<![\w-])fhc-sub(?![\w-])")
+LOCAL_RAN = re.compile(r'^LOCAL: (?:fixed|not fixed|server lost|worktree changed|in the way) · '      # as in fhc-scope.sh
+                       r'|^ "outcome": "(?:fixed|not_fixed|server_lost|worktree_changed|in_the_way)"', re.M)
+SCOPE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fhc-scope.sh")
 RAN_RE = re.compile(r"^[ \t]*(?:\*\*)?Ran on:", re.M)
 
 
@@ -40,7 +44,22 @@ def log_path(arg):
     return os.path.expanduser("~/.local/share/fhc-delegate/delegations.jsonl")
 
 
+def result_text(block):
+    c = block.get("content")
+    return c if isinstance(c, str) else "\n".join(str(x.get("text", "")) for x in c or [] if isinstance(x, dict))
+
+
+def calls_local(command):
+    """The same tokenizer as the hooks: fhc-local at a command position, not a mention."""
+    try:
+        return subprocess.run(["bash", "-c", '. "$1" && fhc_local_call "$2"', "x", SCOPE, command],
+                              capture_output=True, timeout=20).returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def scan(path):
+    local = {}                        # Bash calls that name fhc-local: id -> command
     s = dict(path=path, project=os.path.basename(os.path.dirname(path)), first=None, last=None, lines=0, bad=0,
              hands=0, fhc=0, agents=0, ranon=0, origins=collections.Counter())
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -59,10 +78,14 @@ def scan(path):
                 s["last"] = ts if s["last"] is None or ts > s["last"] else s["last"]
             if o.get("type") == "user" and o.get("turnOrigin"):
                 s["origins"][o["turnOrigin"]] += 1
-            if o.get("type") != "assistant":
-                continue
             content = (o.get("message") or {}).get("content")
             if not isinstance(content, list):
+                continue
+            if o.get("type") == "user":
+                s["fhc"] += sum(isinstance(b, dict) and b.get("type") == "tool_result" and b.get("tool_use_id") in local
+                                and bool(LOCAL_RAN.search(result_text(b))) and calls_local(local[b["tool_use_id"]])
+                                for b in content)
+            if o.get("type") != "assistant":
                 continue
             for b in content:
                 if not isinstance(b, dict):
@@ -76,8 +99,11 @@ def scan(path):
                     s["hands"] += 1
                 if name in AGENTS:
                     s["agents"] += 1
-                if name == "Bash" and isinstance(inp, dict) and FHC_RE.search(str(inp.get("command", ""))):
-                    s["fhc"] += 1
+                if name == "Bash" and isinstance(inp, dict):
+                    if FHC_RE.search(str(inp.get("command", ""))):
+                        s["fhc"] += 1
+                    elif "fhc-local" in str(inp.get("command", "")):
+                        local[b.get("id")] = str(inp["command"])
                 if (name.endswith("send_message") or name.endswith("post_message")) and isinstance(inp, dict):
                     msg = inp.get("message", inp.get("text", ""))
                     s["ranon"] += len(RAN_RE.findall(str(msg).replace("\\n", "\n")))

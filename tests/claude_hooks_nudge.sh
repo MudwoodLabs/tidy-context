@@ -250,6 +250,11 @@ case_ "long transcript, turn starts in the tail -> block" block-why "$W/orig" "$
 mkdir -p "$W/bin"; printf '#!/bin/sh\nexit 2\n' >"$W/bin/awk"; chmod +x "$W/bin/awk"
 PATH="$W/bin:$PATH" case_ "launch detection cannot run -> pass" pass "$W/orig" "$(t < <(U go; C 'pgrep fhc'; TR; WHY "$BAD"))" false 8
 
+# the fhc-local markers: a run that printed them, with no other launch seen, is not blocked
+for m in 'Ran on: fhc-local (mode fhc) · model-a · try 1 · $0 · 312 s' 'Ran on: fhc (mode fhc) · setup freehand · claude-sonnet-5-6 · $0.30 · 54 s · after local: failed'; do
+  case_ "fhc-local marker accepted: ${m:0:30}" pass "$W/orig" "$(t < <(U go; C 'fhc-local --check x <t.md'; TR; AT "$m"))" false 8
+done
+
 # ---- launch detection, seen by both hooks ----
 # launch_case EXPECT(launch|mention|unsure) COMMAND: one counter call on state "5 5 0 5" (a launch zeroes "since" and sets
 # "launched" to 1; "cannot tell" counts the call like any other and sets it to 2), and a Stop on a turn whose transcript holds that command and a bad reason.
@@ -283,9 +288,39 @@ for c in "pgrep -f 'x|fhc|y'" "pgrep -af 'fhc -p'" 'pgrep -f "a;fhc -p b"' 'fhc-
          $'cat >b <<\'E\'\nfhc -p x\nE' $'cat >b <<-E\n\tfhc -p x\n\tE\nls' 'git log --grep "$(echo fhc -p)"' 'ls /opt/fhc/ -p' "bash -c 'echo fhc -p'" \
          "echo \$'a\\'; fhc -p b'" $'cat >b <<\'E O\'\nfhc -p x\nE O\nls' $'cat >b <<"E O"\nfhc -p x\nE O\nls' $'cat >b <<$\'E\'\nfhc -p x\nE\nls' $'cat >b <<$\'E O\'\nfhc -p x\nE O\nls' \
          $'cat >b <<E\n\tE\nfhc -p x\nE' $'bash run.sh <<E\nfhc -p x\nE' $'bash <<E\necho "fhc -p x"\nE' $'bash <<E\nls\nE\ncat <<F\nfhc -p x\nF' "bash run.sh -c 'fhc -p x'" \
-         'command -v fhc -p' 'command -V fhc -p x' 'command -pv fhc -p x'; do
+         'command -v fhc -p' 'command -V fhc -p x' 'command -pv fhc -p x' 'fhc-local --status' 'cat tools/fhc-local' "fhc-local --check 'sh t.sh' <task.md"; do
   launch_case mention "$c"
 done
+# fhc-local counts by what it printed, not by the command: off, busy or refused means nothing was handed over
+# local_case EXPECT(launch|not) COMMAND STDOUT [RESPONSE_SHAPE]
+local_case() {
+  local sd="$W/l$n" st want="6 6 0 6 0" shape="${4:-{stdout:\$o,stderr:\"\"\}}"; n=$((n+1))
+  [ "$1" = launch ] && want="5 0 0 5 1"
+  mkdir -p "$sd/sess"; echo "5 5 0 5" >"$sd/sess/state"
+  jq -nc --arg c "$W/orig" --arg k "$2" --arg o "$3" '{session_id:"sess",cwd:$c,tool_name:"Bash",tool_input:{command:$k},tool_response:'"$shape"'}' \
+    | FHC_NUDGE_STATE_DIR="$sd" "$COUNTER" >/dev/null
+  st="$(cat "$sd/sess/state")"
+  if [ "$st" = "$want" ]; then pass=$((pass+1)); printf 'PASS fhc-local %s: %q\n' "$1" "${3:0:60}"
+  else fail=$((fail+1)); printf 'FAIL fhc-local %s: %q state=[%s]\n' "$1" "$3" "$st"; fi
+}
+LC="fhc-local --check 'sh t.sh' <task.md; echo \$?"
+local_case launch "$LC" $'LOCAL: fixed · model-a · try 1 · 312 s\n  model-a try 1: check passed\n0'
+local_case launch "$LC" $'LOCAL: not fixed · model-a · try 2 · 9 s\n1'
+local_case launch "$LC" 'LOCAL: fixed · model-a · try 1 · 312 s' '$o'
+local_case launch "fhc-local --json --check x <t" $'{\n "outcome": "fixed",\n "reason": null'
+local_case not "$LC" $'LOCAL: off (no config file at /x); nothing was done\n3'
+local_case not "$LC" $'LOCAL: busy · another fhc-local run holds /x\n3'
+local_case not "$LC" $'LOCAL: refused · the worktree is not clean\n2'
+local_case not "$LC" $'LOCAL: unavailable · every tier was unavailable: model-a: busy\n1'
+local_case not "fhc-local --json --check x <t" '{"outcome": "off", "reason": "x"}'
+local_case not 'cat notes' 'LOCAL: fixed · model-a · try 1 · 312 s'
+# a mention of fhc-local is no call of it, whatever the file it reads holds
+local_case not 'cat /tmp/fhc-local.log' 'LOCAL: fixed · model-a · try 1 · 312 s'
+local_case not 'cat runs/fhc-local/result.json' $'{\n "outcome": "fixed",'
+local_case not "grep -r 'x|fhc-local --check' ." 'LOCAL: fixed · model-a · try 1 · 312 s'
+local_case not 'fhc-local --status; cat log' 'LOCAL: fixed · model-a · try 1 · 312 s'
+local_case launch 'cd x && FHC_ARM=stock ~/.local/bin/fhc-local --check "sh t.sh" <task.md' 'LOCAL: fixed · model-a · try 1 · 312 s'
+local_case launch "$LC" $'LOCAL: in the way · model-a · try 1 · 9 s\n1'
 launch_case unsure "$(nest 11)"
 launch_case unsure "$(nest 40)"
 # what the comment in fhc-scope.sh says is not seen; a case that starts to be seen belongs in the list above, and out of the comment

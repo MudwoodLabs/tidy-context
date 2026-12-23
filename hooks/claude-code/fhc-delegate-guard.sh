@@ -26,6 +26,7 @@ runners+='|node[[:space:]]+(--test|[^ ;&|]*test[^ ;&|]*\.m?js)'
 runners+='|php[[:space:]]+[^ ;&|]*(run_tests|test_runner|test_[a-z_]+)\.php|[^ ;&|]*run_(security_)?tests\.sh'
 runners+='|swift[[:space:]]+test|xcodebuild([[:space:]][^;&|]*)?[[:space:]]test'
 runner="([^ ;&|]*/)?(${runners})([[:space:]]|$|[;)&|])"
+# (A quoted `cd a && pytest` matches too. For `fhc-local --check 'cd a && pytest'`, start with FHC_ARM=stock.)
 grep -qE "${lead}${prefix}${runner}" <<<"$cmd" || exit 0
 grep -qE '(^|[^A-Za-z0-9_])FHC_ARM=stock([^A-Za-z0-9_]|$)' <<<"$cmd" && exit 0
 
