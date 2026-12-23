@@ -1,10 +1,12 @@
-"""HTTP with a deadline for the whole exchange, and a tier's model server: is it up, is it busy, start and stop."""
+"""HTTP with a deadline for the whole exchange, and a tier's model server: is it up, is it busy, start and stop.
+Also the gate, a command run the same way as start."""
 import http.client
 import json
 import os
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -79,6 +81,47 @@ def busy(url):
         return False
 
 
+def shell(cmd, timeout, out):
+    """Exit code of `cmd`, None on timeout, when its whole process group is killed. Output goes to the file `out`, so a
+    server it leaves running can hold it. It runs outside the sandbox, so from / and not from a folder that may hold
+    someone else's files."""
+    p = subprocess.Popen(["bash", "-c", cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                         start_new_session=True, cwd="/")
+    try:
+        return p.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    finally:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+
+
+def gate(cmd, timeout):
+    """None when the config's gate command allows the run (exit 0), else why not, on one line."""
+    with tempfile.TemporaryFile() as out:
+        try:
+            rc = shell(cmd, timeout, out)
+        except (OSError, ValueError) as e:
+            return f"the gate could not be started: {one_line(str(e))}"
+        if rc == 0:
+            return None
+        out.seek(0)
+        said = one_line(out.read(2000).decode("utf-8", "replace"))
+    why = f"the gate did not finish within {timeout} s" if rc is None else f"the gate refused, exit {rc}"
+    return f"{why}: {said}" if said else why
+
+
+def one_line(text):
+    """The first line of `text`, without control characters, at most 200 characters."""
+    line = (text.strip().splitlines() or [""])[0]
+    line = "".join(c if c.isprintable() else " " for c in line).strip()
+    return line if len(line) <= 200 else line[:200] + "..."
+
+
 class Server:
     def __init__(self, tier, log):
         self.tier, self.log, self.started, self.note = tier, log, False, None
@@ -92,22 +135,8 @@ class Server:
             return ""
 
     def _shell(self, cmd, timeout):
-        """Exit code of `cmd`, None on timeout. Output goes to the log, so a server it leaves running can hold it. It
-        runs outside the sandbox, so from / and not from a folder that may hold someone else's files."""
         with open(self.log, "ab") as out:
-            p = subprocess.Popen(["bash", "-c", cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                 start_new_session=True, cwd="/")
-            try:
-                return p.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                return None
-            finally:
-                if p.poll() is None:
-                    try:
-                        os.killpg(p.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    p.wait()
+            return shell(cmd, timeout, out)
 
     def ready(self):
         """None when the server can be used, else why not."""

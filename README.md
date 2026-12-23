@@ -404,7 +404,7 @@ them, four only after small edits: a missed short input, a hidden error cause, c
 does. The step to a second model was run once. Larger fixes, other languages and the saving were not measured.
 
 ```bash
-fhc-local --status                                  # on or off, why, and the tier names; contacts nothing
+fhc-local --status                                  # on or off, why, the tier names; runs the gate, no model server
 fhc-local --check 'python3 -m unittest tests.test_x' --protect tests/test_x.py < task.md
 ```
 
@@ -441,7 +441,7 @@ the check needs (a virtualenv, `node_modules`) has to lie outside the worktree a
 | 0 | fixed: the change is in the worktree |
 | 1 | not fixed, no tier available, the worktree was changed during the run, or something ignored is in the way (the diff is saved); nothing was written |
 | 2 | usage or setup error |
-| 3 | off, or another run is going on |
+| 3 | off (also: the gate refused), or another run is going on |
 | 4 | the run did not finish: an internal error or a signal. Nothing was written, or it was put back; if that failed, the output says so |
 
 `~/.config/fhc-delegate/local.json` (or `$FHC_LOCAL_CONFIG`); `FHC_LOCAL=1` or `0` overrides `enabled` for one run:
@@ -460,6 +460,15 @@ the check needs (a virtualenv, `node_modules`) has to lie outside the worktree a
   ]
 }
 ```
+
+An optional top-level `gate` lets something outside decide whether local models may be used now, for example a remote
+switch, a reservation or a list of allowed repositories: `"gate": "my-gate-script", "gate_timeout": 20`. It is a shell
+command, run like `start`: outside the sandbox and from `/`, so it cannot learn the worktree from its working folder
+(it does get fhc-local's environment). When local-first is turned on, it runs once per run, before the check and every
+tier, also when a server is already up, and `--status` runs it too. `FHC_LOCAL=1` does not skip it; when `FHC_LOCAL=0`
+or `enabled` leaves local-first off, it is not run. Exit 0 goes on. Any other exit, no result within `gate_timeout`
+seconds (default 20; its process group is killed) or a command that cannot start means off: `--status` prints `off`, a
+run exits 3 and writes no result, and the output has the first line of what the command printed (at most 200 characters).
 
 | Tier field | Default | |
 |---|---|---|

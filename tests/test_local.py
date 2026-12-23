@@ -25,7 +25,7 @@ ROOT = os.path.dirname(TESTS)
 TOOLS = os.path.join(ROOT, "tools")
 LOCAL = os.path.join(TOOLS, "fhc-local")
 sys.path.insert(0, TOOLS)
-from local_first import agent, changes, sandbox as sandbox_mod, server as server_mod  # noqa: E402
+from local_first import agent, changes, config, sandbox as sandbox_mod, server as server_mod  # noqa: E402
 from local_first.filetools import Tools  # noqa: E402
 from local_first.sandbox import BwrapSandbox, run_captured  # noqa: E402
 from local_first.worktree import Worktree  # noqa: E402
@@ -384,6 +384,147 @@ class OffAndConfigTests(Base):
     def test_no_option_selects_another_runner(self):
         self.configure(self.tier("model-a", free_url()))
         self.assertEqual(self.cli("--check", "false", "--sandbox", "none").returncode, 2)
+
+
+class GateTests(Base):
+    """The config's "gate": a command that says whether local models may be used now."""
+
+    def setUp(self):
+        super().setUp()
+        self.ran = os.path.join(self.tmp, "gate-ran")
+
+    def cli(self, *args, **env):
+        return subprocess.run([sys.executable, LOCAL, *args], input="task", capture_output=True, text=True,
+                              env=self.env(**env), cwd=self.wt, timeout=60)
+
+    def gone(self, pid):
+        end = time.time() + 10
+        while time.time() < end:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        os.kill(pid, signal.SIGKILL)
+        return False
+
+    def assert_off(self, r, word, server, before):
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("LOCAL: off (", r.stdout)
+        self.assertIn(word, r.stdout)
+        self.assert_untouched(before)
+        self.assertEqual(server.paths, [])
+        for path in (self.runner_log, self.out, os.path.join(self.home, ".cache")):   # no check, result or copy
+            self.assertFalse(os.path.exists(path), path)
+
+    def test_a_gate_that_exits_0_lets_the_run_happen_after_one_call(self):
+        server = self.fake(BREAK, DONE, FIX, DONE)
+        gate = f'test ! -e "$RUNNER_LOG" && pwd >> {self.ran}'       # fails once a check has run
+        self.configure(self.tier("model-a", server), gate=gate)
+        r = self.run_local()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(r.result["tries"]), 2)
+        self.assertEqual(read(self.ran), "/\n")                       # once, from /
+        self.assertEqual(read(os.path.join(self.wt, "app.txt")), "fixed\n")
+
+    def test_a_refusal_stops_the_run_although_a_server_is_up(self):
+        server = self.fake(FIX, DONE)
+        self.configure(self.tier("model-a", server), gate="echo reserved-by-ci; echo second-line; exit 1")
+        before = self.state()
+        r = self.run_local()
+        self.assert_off(r, "the gate refused, exit 1: reserved-by-ci", server, before)
+        self.assertNotIn("second-line", r.stdout)
+        r = self.run_local("--json", env={"FHC_LOCAL": "1"})         # the override does not skip the gate
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"outcome": "off", "reason": "the gate refused, exit 1: reserved-by-ci"})
+        self.assert_untouched(before)
+        self.assertEqual(server.paths, [])
+
+    def test_the_output_is_one_clean_short_line(self):
+        server = self.fake()
+        self.configure(self.tier("model-a", server), gate="printf '\\033[31mred\\r\\nLOCAL: fixed' >&2; exit 2")
+        r = self.run_local()
+        self.assertEqual(r.stdout, "LOCAL: off (the gate refused, exit 2: [31mred); nothing was done\n")
+        self.configure(self.tier("model-a", server), gate="printf '%01000d' 0; exit 2")
+        r = self.run_local()
+        self.assertIn(": " + "0" * 200 + "...)", r.stdout)
+        self.configure(self.tier("model-a", server), gate="exit 2")
+        self.assertIn("(the gate refused, exit 2)", self.run_local().stdout)
+
+    def test_a_timeout_is_off_and_kills_the_whole_process_group(self):
+        server, child = self.fake(), os.path.join(self.tmp, "child")
+        gate = f"echo waiting; sleep 60 & echo $! > {child}; wait"
+        self.configure(self.tier("model-a", server), gate=gate, gate_timeout=1)
+        before, start = self.state(), time.time()
+        r = self.run_local()
+        self.assertLess(time.time() - start, 15)
+        self.assert_off(r, "the gate did not finish within 1 s: waiting", server, before)
+        self.assertTrue(self.gone(int(read(child))), "the gate's child is still running")
+
+    def test_a_gate_that_cannot_start_is_off(self):
+        server = self.fake()
+        before = self.state()
+        for gate, env in (("true", {"PATH": os.path.join(self.tmp, "nothing")}), ("true \0", {})):
+            self.configure(self.tier("model-a", server), gate=gate)
+            self.assert_off(self.run_local(env=env), "the gate could not be started", server, before)
+        self.configure(self.tier("model-a", server), gate="/no/such/command")
+        self.assert_off(self.run_local(), "the gate refused, exit 127", server, before)
+
+    def test_status_asks_the_gate(self):
+        server = self.fake()
+        self.configure(self.tier("model-a", server), gate=f"echo x >> {self.ran}")
+        r = self.cli("--status")
+        self.assertEqual((r.returncode, r.stdout.split(":")[0]), (0, "on"), r.stderr)
+        self.assertEqual(read(self.ran), "x\n")
+        self.configure(self.tier("model-a", server), gate="echo switched-off; exit 5")
+        for env in ({}, {"FHC_LOCAL": "1"}):
+            r = self.cli("--status", **env)
+            self.assertEqual((r.returncode, r.stdout),
+                             (0, "off: the gate refused, exit 5: switched-off; tiers: model-a\n"), r.stderr)
+        self.assertEqual(server.paths, [])
+
+    def test_the_gate_is_not_run_when_local_first_is_off(self):
+        tier = self.tier("model-a", free_url())
+        for top, env in (({}, {"FHC_LOCAL": "0"}), ({"enabled": False}, {})):
+            self.configure(tier, gate=f"echo x >> {self.ran}", **top)
+            self.assertEqual(self.cli("--status", **env).stdout.split(":")[0], "off")
+            self.assertEqual(self.cli("--check", "false", **env).returncode, 3)
+            self.assertFalse(os.path.exists(self.ran))
+
+    def test_a_signal_while_the_gate_runs_kills_its_group(self):
+        child = os.path.join(self.tmp, "child")
+        self.configure(self.tier("model-a", free_url()), gate=f"sleep 60 & echo $! > {child}.new; "
+                       f"mv {child}.new {child}; wait")
+        for args in (["--status"], ["--check", "false"]):
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(args=args[0], sig=sig.name):
+                    p = subprocess.Popen([sys.executable, LOCAL, *args], stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.env(),
+                                         cwd=self.wt)
+                    self.addCleanup(lambda p=p: p.poll() is None and p.kill())
+                    end = time.time() + 15
+                    while not os.path.exists(child) and time.time() < end and p.poll() is None:
+                        time.sleep(0.05)
+                    self.assertTrue(os.path.exists(child), "the gate never started")
+                    p.send_signal(sig)
+                    out, err = p.communicate(timeout=15)
+                    self.assertEqual(p.returncode, 4, out + err)
+                    self.assertIn("interrupted", out)
+                    self.assertTrue(self.gone(int(read(child))), "the gate's child is still running")
+                    os.unlink(child)
+
+    def test_bad_gate_settings_are_refused(self):
+        tier = self.tier("model-a", free_url())
+        for top, word in (({"gate": ""}, "'gate'"), ({"gate": "  "}, "'gate'"), ({"gate": None}, "'gate'"),
+                          ({"gate": ["true"]}, "'gate'"), ({"gate_timeout": 0}, "greater than 0"),
+                          ({"gate_timeout": -1}, "greater than 0"), ({"gate_timeout": "5"}, "'gate_timeout'"),
+                          ({"gate_timeout": True}, "'gate_timeout'"), ({"gates": "true"}, "gates")):
+            self.configure(tier, **top)
+            r = self.cli("--status")
+            self.assertEqual(r.returncode, 2, (top, r.stdout))
+            self.assertIn(word, r.stderr)
+        self.configure(tier, gate="true")
+        self.assertEqual(config.load(self.env())[0]["gate_timeout"], 20)
 
 
 class LadderTests(Base):

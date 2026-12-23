@@ -11,7 +11,8 @@ shows the copy at DIR's path; ignored and untracked files are not in it. A --pro
 to it are dropped. It never calls Claude: when the local tries fail, the caller sends the task to Claude.
 
 OFF by default. Config: $FHC_LOCAL_CONFIG, else ~/.config/fhc-delegate/local.json ("enabled": true and "tiers").
-FHC_LOCAL=1 or 0 overrides "enabled" for one run.
+FHC_LOCAL=1 or 0 overrides "enabled" for one run. A "gate" command in the config is run once per run, and by --status,
+when local-first is turned on: any result but exit 0 within "gate_timeout" seconds (default 20) means off.
 
 Exit status:
   0  fixed: the change is in DIR, unstaged, HEAD unmoved
@@ -24,10 +25,11 @@ Exit status:
 import argparse
 import json
 import os
+import signal
 import sys
 import time
 
-from . import config, ladder, sandbox as sandbox_mod
+from . import config, ladder, sandbox as sandbox_mod, server
 from .changes import InTheWay, RollbackFailed, WorktreeChanged
 from .worktree import Refuse
 
@@ -88,6 +90,28 @@ def show(text):
         sys.stdout = open(os.devnull, "w")
 
 
+def ask_gate(cfg):
+    """None to go on, else why the gate says off. A signal while it runs raises ladder.Interrupted, after the gate's
+    process group is killed."""
+    if not cfg["gate"]:
+        return None
+    before = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    ladder.Signals()
+    try:
+        return server.gate(cfg["gate"], cfg["gate_timeout"])
+    finally:
+        for s, handler in before.items():
+            signal.signal(s, handler)
+
+
+def off(args, reason):
+    if args.json:
+        print(json.dumps({"outcome": "off", "reason": reason}))
+    else:
+        show(f"LOCAL: off ({reason}); nothing was done")
+    return 3
+
+
 def main(argv, sandbox=None):
     """`sandbox` is for the tests, which import this: no argument, variable or config key can set it."""
     ap = parser()
@@ -102,18 +126,25 @@ def main(argv, sandbox=None):
     except config.ConfigError as e:
         print(f"LOCAL: bad config: {e}", file=sys.stderr)
         return 2
+    if not args.status:
+        if not on:
+            return off(args, reason)
+        if not args.check or not args.check.strip():
+            ap.error("--check 'CMD' is required")
+    if on:
+        try:
+            refused = ask_gate(cfg)
+        except ladder.Interrupted as e:
+            show(f"LOCAL: interrupted (signal {e.args[0]}) while the gate ran; nothing was done")
+            return ladder.EXIT["interrupted"]
+        if refused:
+            on, reason = False, refused
     if args.status:
         names = ", ".join(t["name"] for t in cfg["tiers"]) if cfg else ""
-        print(f"{'on' if on else 'off'}: {reason}" + (f"; tiers: {names}" if names else ""))
+        show(f"{'on' if on else 'off'}: {reason}" + (f"; tiers: {names}" if names else ""))
         return 0
     if not on:
-        if args.json:
-            print(json.dumps({"outcome": "off", "reason": reason}))
-        else:
-            print(f"LOCAL: off ({reason}); nothing was done")
-        return 3
-    if not args.check or not args.check.strip():
-        ap.error("--check 'CMD' is required")
+        return off(args, reason)
 
     directory = os.path.realpath(args.worktree)
     out = os.path.realpath(args.out or os.path.join(home, ".cache", "fhc", "local-runs",
