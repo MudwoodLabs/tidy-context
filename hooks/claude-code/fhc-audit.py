@@ -7,7 +7,8 @@ report, default ~/.local/share/fhc-delegate/audit-YYYY-MM-DD.md.
 
 Per session (one transcript file), main chain only (lines with isSidechain are skipped):
   hands-on   tool_use blocks named Bash, Read, Grep, Glob, Edit or Write
-  fhc runs   Bash commands that start fhc with -p (`fhc ... -p`, any path to fhc) or call fhc-sub
+  fhc runs   Bash commands that start fhc with -p (`fhc ... -p`, any path to fhc), call fhc-sub, or run fhc-local
+             (not --status)
   agents     tool_use blocks named Agent or Task
   ran-on     lines starting "Ran on:" (optionally bold) in assistant text and in the message of send_message /
              post_message tool inputs
@@ -23,7 +24,8 @@ import argparse, collections, datetime as dt, glob, json, os, re, subprocess, sy
 
 HANDS = {"Bash", "Read", "Grep", "Glob", "Edit", "Write"}
 AGENTS = {"Agent", "Task"}
-FHC_RE = re.compile(r"(?:^|[\s;&|(`])(?:[^\s;&|()`]*/)?fhc(?![\w.-])[^;&|\n]*?\s-p(?![\w-])|(?<![\w-])fhc-sub(?![\w-])")
+FHC_RE = re.compile(r"(?:^|[\s;&|(`])(?:[^\s;&|()`]*/)?fhc(?![\w.-])[^;&|\n]*?\s-p(?![\w-])|(?<![\w-])fhc-sub(?![\w-])"
+                    r"|(?:^|[;&|(\n])\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[^\s;&|()`]*/)?fhc-local(?![\w.-])(?![^;&|\n]*\s(?:--status|--help|-h)\b)")
 RAN_RE = re.compile(r"^[ \t]*(?:\*\*)?Ran on:", re.M)
 
 

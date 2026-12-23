@@ -41,6 +41,16 @@ The user sets the mode, in this order of precedence:
 
 Modes: `fhc` (always delegate; the default), `stock` (never delegate), `random` (opt-in, for benchmarks only: a fair coin per task, so the logged runs are an unbiased sample). Anything else makes the script exit 2; do not guess, ask the user. If the user names an arm for a task in words, use it and log mode=`user`.
 
+## Local models first (off by default)
+
+`fhc-local` lets a local model server try a small fix before fhc. It never calls Claude. Use it only when all of these hold: the arm is `fhc`; `fhc-local --status` prints `on`; and the task is a small, clear coding fix with a test that proves it. Reviews, analysis, larger or multi-part work, high-risk paths, and anything needing the network or a service the sandbox lacks go straight to fhc.
+
+1. In a fresh linked worktree, write the failing test first where practical and commit it there. The worktree must be clean.
+2. `fhc-local --check 'CMD' --protect PATH-OF-THE-TEST < task.md`. CMD must fail on the untouched worktree; fhc-local runs it there itself. It runs in a sandbox without network, with only the worktree and what the config mounts.
+3. By exit status: **0** fixed, the change is staged: read the diff and re-run the tests yourself (step 4 of "How to run it"), and look at any "protected files touched" or "new ignored files" line. **1** not fixed, the worktree is as before: send the task to `fhc --model claude-sonnet-5-6`, with the output in the `last check output` file it names. **2** fix the call. **3** (off or busy) go straight to fhc.
+
+Marker: `Ran on: fhc-local (mode fhc) · <tier> · try 1 · $0 · 312 s` (tier, try and seconds from its output). After a fallback, the usual fhc marker with ` · after local: failed`. Log line: arm `local`, model = the tier name, cost 0, plus `local_result` (the `outcome` in result.json).
+
 ## Show which arm ran (visible in any Claude Code front end)
 
 End the reply for every task that went through "Choose the arm" with one marker line, as plain text on its own line, so it shows in the desktop app, the terminal and the VS Code panel alike:

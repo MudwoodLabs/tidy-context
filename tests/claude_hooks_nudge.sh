@@ -250,6 +250,11 @@ case_ "long transcript, turn starts in the tail -> block" block-why "$W/orig" "$
 mkdir -p "$W/bin"; printf '#!/bin/sh\nexit 2\n' >"$W/bin/awk"; chmod +x "$W/bin/awk"
 PATH="$W/bin:$PATH" case_ "launch detection cannot run -> pass" pass "$W/orig" "$(t < <(U go; C 'pgrep fhc'; TR; WHY "$BAD"))" false 8
 
+# the fhc-local markers: a run that printed them, with no other launch seen, is not blocked
+for m in 'Ran on: fhc-local (mode fhc) · model-a · try 1 · $0 · 312 s' 'Ran on: fhc (mode fhc) · setup freehand · claude-sonnet-5-6 · $0.30 · 54 s · after local: failed'; do
+  case_ "fhc-local marker accepted: ${m:0:30}" pass "$W/orig" "$(t < <(U go; C 'fhc-local --check x <t.md'; TR; AT "$m"))" false 8
+done
+
 # ---- launch detection, seen by both hooks ----
 # launch_case EXPECT(launch|mention|unsure) COMMAND: one counter call on state "5 5 0 5" (a launch zeroes "since" and sets
 # "launched" to 1; "cannot tell" counts the call like any other and sets it to 2), and a Stop on a turn whose transcript holds that command and a bad reason.
@@ -274,7 +279,7 @@ for c in 'fhc -p x' 'fhc --model opus --print "a b"' 'fhc "a; b | c" -p' 'fhc-su
          "p=\$'it\\'s'; fhc -p x" "bash -c \$'cd x\\nfhc -p y'" 'p=$"a"; fhc -p x' $'cat >b <<\'E O\'\nit\'s\nE O\nfhc -p x' $'cat >b <<$\'E\'\nit\'s\nE\nfhc -p x' \
          '$(fhc -p x)' '"$(fhc -p x)"' 'eval "$(fhc -p x)"' $'bash <<E\nfhc -p x\nE' $'cd x && env A=1 bash -s >o <<-\'E F\'\n\tcd y\n\tfhc -p x\n\tE F\nls' \
          $'bash -euo pipefail <<E | tee o\nfhc -p x\nE' "bash -euo pipefail -c 'fhc -p x'" "bash -cx 'fhc -p x'" 'command -v fhc && fhc -p x' 'command fhc -p x' 'command -p fhc -p x' \
-         'fhc --model opus -p<b' 'coproc fhc -p x' "$(nest 10)"; do
+         'fhc --model opus -p<b' 'coproc fhc -p x' "fhc-local --check 'sh t.sh' <task.md" 'cd X && FHC_LOCAL=1 ~/bin/fhc-local --check x --protect t <b' "$(nest 10)"; do
   launch_case launch "$c"
 done
 # shellcheck disable=SC2016
@@ -283,7 +288,7 @@ for c in "pgrep -f 'x|fhc|y'" "pgrep -af 'fhc -p'" 'pgrep -f "a;fhc -p b"' 'fhc-
          $'cat >b <<\'E\'\nfhc -p x\nE' $'cat >b <<-E\n\tfhc -p x\n\tE\nls' 'git log --grep "$(echo fhc -p)"' 'ls /opt/fhc/ -p' "bash -c 'echo fhc -p'" \
          "echo \$'a\\'; fhc -p b'" $'cat >b <<\'E O\'\nfhc -p x\nE O\nls' $'cat >b <<"E O"\nfhc -p x\nE O\nls' $'cat >b <<$\'E\'\nfhc -p x\nE\nls' $'cat >b <<$\'E O\'\nfhc -p x\nE O\nls' \
          $'cat >b <<E\n\tE\nfhc -p x\nE' $'bash run.sh <<E\nfhc -p x\nE' $'bash <<E\necho "fhc -p x"\nE' $'bash <<E\nls\nE\ncat <<F\nfhc -p x\nF' "bash run.sh -c 'fhc -p x'" \
-         'command -v fhc -p' 'command -V fhc -p x' 'command -pv fhc -p x'; do
+         'command -v fhc -p' 'command -V fhc -p x' 'command -pv fhc -p x' 'fhc-local --status' 'fhc-local --help' 'which fhc-local' 'cat tools/fhc-local' "echo 'fhc-local --check x'"; do
   launch_case mention "$c"
 done
 launch_case unsure "$(nest 11)"

@@ -21,7 +21,7 @@ class UpdateLinksTest(unittest.TestCase):
         r = self.run_update("--links")
         self.assertEqual(r.returncode, 0, r.stderr)
         for name, target in [("fhc", "fhc"), ("fhc-undo", "tools/fhc-undo"), ("fhc-history", "tools/fhc-history"),
-                             ("fhc-update", "tools/fhc-update")]:
+                             ("fhc-update", "tools/fhc-update"), ("fhc-local", "tools/fhc-local")]:
             p = os.path.join(self.home, ".local", "bin", name)
             self.assertTrue(os.path.islink(p), name)
             self.assertEqual(os.path.realpath(p), os.path.join(REPO, target))

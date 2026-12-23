@@ -26,7 +26,10 @@ runners+='|node[[:space:]]+(--test|[^ ;&|]*test[^ ;&|]*\.m?js)'
 runners+='|php[[:space:]]+[^ ;&|]*(run_tests|test_runner|test_[a-z_]+)\.php|[^ ;&|]*run_(security_)?tests\.sh'
 runners+='|swift[[:space:]]+test|xcodebuild([[:space:]][^;&|]*)?[[:space:]]test'
 runner="([^ ;&|]*/)?(${runners})([[:space:]]|$|[;)&|])"
-grep -qE "${lead}${prefix}${runner}" <<<"$cmd" || exit 0
+# The quoted check handed to fhc-local runs in fhc-local's sandbox, not here: it is not matched.
+scan="$cmd"
+case "$cmd" in *fhc-local*) scan="$(sed -E "s/--check([[:space:]]+|=)('[^']*'|\"[^\"\$\`]*\")/--check X/g" <<<"$cmd")";; esac
+grep -qE "${lead}${prefix}${runner}" <<<"$scan" || exit 0
 grep -qE '(^|[^A-Za-z0-9_])FHC_ARM=stock([^A-Za-z0-9_]|$)' <<<"$cmd" && exit 0
 
 dir="$(sed -nE 's/^[[:space:]]*cd[[:space:]]+("?)([^";&|]+)\1[[:space:]]*(&&|;).*/\2/p' <<<"$cmd" | sed 's/[[:space:]]*$//')"

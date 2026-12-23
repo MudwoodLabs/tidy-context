@@ -36,6 +36,11 @@ chk "log summary" 1 "$(grep -c '1 entries (0 not JSON), 1 dated in the window; b
 mkdir -p "$W/k/proj"
 kind() { local f="$W/k/proj/$1.jsonl" o; shift; for o in "$@"; do jq -nc --arg o "$o" '{type:"user",turnOrigin:$o,message:{content:"go"}}'; done >"$f"
          for _ in $(seq 1 40); do tu Bash '{"command":"ls"}'; done >>"$f"; }
+mkdir -p "$W/lc/proj"
+{ tu Bash '{"command":"fhc-local --check x <t.md"}'; tu Bash '{"command":"cd x && ~/bin/fhc-local --check x"}'
+  tu Bash '{"command":"fhc-local --status"}'; tu Bash '{"command":"cat tools/fhc-local"}'; } >"$W/lc/proj/l.jsonl"
+out="$("$A" --projects "$W/lc" --log "$W/log.jsonl" --stdout)"
+chk "fhc-local runs count, --status and reading it do not" 1 "$(grep -c '^Totals over non-headless sessions (1): hands-on 4, fhc runs 2,' <<<"$out")"
 kind w1 sdk task_notification; kind w2 sdk peer; kind w3 peer; kind w4 human sdk task_notification; kind w5 task_notification
 out="$("$A" --projects "$W/k" --log "$W/log.jsonl" --stdout)"
 chk "kinds by turnOrigin" "headless unknown unknown human unknown" \

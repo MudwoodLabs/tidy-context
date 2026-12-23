@@ -20,7 +20,7 @@ git clone https://github.com/MudwoodLabs/tidy-context.git ~/tools/tidy-context
 ~/tools/tidy-context/tools/fhc-update --links    # ~/.local/bin on PATH
 ```
 
-That links `fhc`, `fhc-undo`, `fhc-history` and `fhc-update` into `~/.local/bin`, and the `fhc-delegate` skill
+That links `fhc`, `fhc-undo`, `fhc-history`, `fhc-update` and `fhc-local` into `~/.local/bin`, and the `fhc-delegate` skill
 (`skills/fhc-delegate/`) into `~/.claude/skills/`, all pointing into the clone: one copy per machine, nothing to
 edit by hand. An existing real `~/.claude/skills/fhc-delegate` folder is moved to `~/.cache/fhc/old-skill-TIME`.
 
@@ -47,7 +47,7 @@ and a weekly audit. `FHC_NO_CLAUDE_HOOKS=1 fhc-update --links` skips this step.
 | Hook (event) | What it does in a directory in scope |
 |---|---|
 | `fhc-delegate-guard.sh` (PreToolUse, Bash) | refuses a test run (pytest, npm test, vitest, ...) and says to hand it to fhc; `FHC_ARM=stock CMD` runs it anyway |
-| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`). Only a command that launches fhc (`fhc ... -p` or `fhc-sub`) restarts the count; a quoted mention, `fhc --help` or loading the skill does not |
+| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`). Only a command that launches fhc (`fhc ... -p`, `fhc-sub` or `fhc-local`) restarts the count; a quoted mention, `fhc --help` or loading the skill does not |
 | `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one, or made 8 or more (`FHC_NUDGE_WHY_MIN`) with no fhc launch seen and its last `Ran on:` line says stock with a `why:` in which it recognises none of the known reasons (list at the top of the script; "browser" needs a browser tool call in the turn). The last rule is off when the mode is `stock` |
 | `fhc-delegate-reminder.sh` (SessionStart) | one line of context: delegable work goes through the skill |
 
@@ -392,6 +392,66 @@ Settings (environment variables):
 | `FHC_SUB_TIMEOUT` | 900 | with `--delegate`: seconds before `fhc-sub` stops a sub-session |
 | `FHC_BUDGET_USD` | unset | a spend budget shared by the session and its `fhc-sub` sub-sessions (see Sub-sessions) |
 | `FHC_DELEGATE_ANYWAY=1` | off | with `--delegate`: start even though the session's Bash is restricted (see above) |
+
+### Local models first: `fhc-local` (opt-in, off by default)
+
+`fhc-local` gives a small fix to a local OpenAI-compatible server (llama-server) before Claude sees it. It is off
+unless you turn it on, and **it has not been measured on everyday work yet**.
+
+```bash
+fhc-local --status                                  # on or off, why, and the tier names; contacts nothing
+fhc-local --check 'python3 -m unittest tests.test_x' --protect tests/test_x.py < task.md
+```
+
+The models ("tiers") are tried in the configured order, each up to `tries` times, until the check passes and at least
+one file changed. Every try starts from the same files; a later one is told how the check failed. When none passes,
+the worktree is put back and the exit status says so; fhc-local never calls Claude itself. On success the change is
+left staged and HEAD does not move. It needs Linux with [bubblewrap](https://github.com/containers/bubblewrap), and a
+clean **linked** git worktree (`git worktree add`), never a main checkout. A check that already passes is refused.
+
+The model's commands and the check run in a sandbox: no network, a cleared environment, the worktree writable,
+`/usr` and `/etc` and the configured `ro_binds` read-only, and nothing else of your home folder or of the main
+repository's git data.
+
+`~/.config/fhc-delegate/local.json` (or `$FHC_LOCAL_CONFIG`); `FHC_LOCAL=1` or `0` overrides `enabled` for one run:
+
+```json
+{
+  "enabled": true,
+  "tiers": [
+    {"name": "model-a", "url": "http://127.0.0.1:8081", "ctx": 32768},
+    {"name": "model-b", "url": "http://127.0.0.1:8082", "ctx": 65536, "tries": 1,
+     "start": "my-start-script", "stop": "my-stop-script"}
+  ],
+  "repos": [
+    {"path": "~/code/some-project", "ro_binds": ["/opt/some-venv"], "path_dirs": ["/opt/some-venv/bin"],
+     "env": {"SOME_SETTING": "1"}, "init": ""}
+  ]
+}
+```
+
+| Tier field | Default | |
+|---|---|---|
+| `name`, `url`, `ctx` | required | `ctx` is the server's context size in tokens |
+| `tries` | 2 | |
+| `max_tokens`, `max_tools` | 8000, 150 | per reply; tool calls per try |
+| `wall` | 1800 | seconds per try; also the limit for each run of the check |
+| `temperature`, `top_p`, `top_k` | not sent | |
+| `start`, `stop`, `start_timeout` | none, none, 300 | shell commands, run on this machine outside the sandbox |
+
+A tier is skipped when its server is busy (`/slots`), answers `/health` with something other than 200, or is down and
+cannot be started. `start` runs only when nothing answers at all, and `stop` only for a server this run started,
+including when the run is interrupted. A `start` that exits nonzero is taken to have started nothing, so `stop` is not
+run for it. If a server disappears during a try, the whole run stops and no other tier is started. One run at a time
+per machine (`~/.cache/fhc/local.lock`, or `$FHC_LOCAL_LOCK`). `repos` entries apply to every worktree of the
+repository at `path`. Results, diffs, check output and transcripts go to `~/.cache/fhc/local-runs/` (or `--out`).
+
+A `--protect` path is relative to the worktree.
+
+Limits: Git-ignored files are left alone, so one that a try creates or changes stays (new ones are listed in the
+result) and can affect the check. `--protect` puts the named files back before the check, but the check still runs the
+model's code, which can do what any code in that process can: read the diff. Worktrees with submodules or nested
+repositories are refused. SIGKILL cannot be caught: the worktree and a started server are then left as they are.
 
 ## How it works
 
