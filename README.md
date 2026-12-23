@@ -393,10 +393,15 @@ Settings (environment variables):
 | `FHC_BUDGET_USD` | unset | a spend budget shared by the session and its `fhc-sub` sub-sessions (see Sub-sessions) |
 | `FHC_DELEGATE_ANYWAY=1` | off | with `--delegate`: start even though the session's Bash is restricted (see above) |
 
-### Local models first: `fhc-local` (opt-in, off by default)
+### Local models first: `fhc-local` (experimental, off by default)
 
 `fhc-local` gives a small fix to a local OpenAI-compatible server (llama-server) before Claude sees it. It is off
-unless you turn it on, and **it has not been measured on everyday work yet**.
+unless you turn it on, and **it is experimental**. What was
+tried (2026-12-22, one run each): six small past bug fixes from two Python projects, 6 to 37 changed lines in the original fix, each
+redone from its regression test. A 35B model (Qwen4-35B-A3B, Q5 quantization) passed the check on its first try on all
+six, in 1 to 4 minutes each including loading the model. An independent review of the six diffs would merge all of
+them, four only after small edits: a missed short input, a hidden error cause, comments that claim more than the code
+does. The step to a second model was run once. Larger fixes, other languages and the saving were not measured.
 
 ```bash
 fhc-local --status                                  # on or off, why, and the tier names; contacts nothing
