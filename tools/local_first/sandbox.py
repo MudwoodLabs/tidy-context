@@ -11,11 +11,13 @@ import select
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 
 HEAD_CHARS, TAIL_CHARS = 4000, 12000
 KEEP_BYTES = (HEAD_CHARS + TAIL_CHARS) * 4
 MAX_FILE_KB = 1 << 20                      # 1 GiB per file
+SCRATCH = "/scratch"                        # mounted last, so it hides what else is below it
 SYSTEM_DIRS = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64")
 
 
@@ -114,10 +116,14 @@ class BwrapSandbox:
         common, home = os.path.realpath(common_dir), os.path.realpath(home)
         if _within(home, worktree):
             return "the worktree is, or contains, the home folder"
+        if _within(worktree, SCRATCH):
+            return f"the worktree is under {SCRATCH}, where the sandbox puts its own scratch folder"
         if any(_within(common, os.path.realpath(d)) for d in SYSTEM_DIRS):
             return "the main repository's git data is inside a folder the sandbox shows"
         for p in repo.get("ro_binds", []):
             for real in {os.path.realpath(p), os.path.normpath(p)}:
+                if _within(real, SCRATCH) or _within(SCRATCH, os.path.normpath(p)):
+                    return f"ro_binds entry {p} would be hidden by the sandbox's {SCRATCH}"
                 if _within(common, real) or _within(real, common):
                     return f"ro_binds entry {p} would show the main repository's git data"
                 if _within(home, real):
@@ -142,7 +148,7 @@ class BwrapSandbox:
             a += ["--ro-bind", os.path.realpath(p), p]
         a += ["--bind", copy, worktree]
         if scratch:
-            a += ["--bind", scratch, "/scratch"]
+            a += ["--bind", scratch, SCRATCH]
         env = {"PATH": ":".join(repo.get("path_dirs", []) + ["/usr/local/bin", "/usr/bin", "/bin"]),
                "HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "TERM": "dumb", "PYTHONDONTWRITEBYTECODE": "1"}
         env.update(repo.get("env", {}))
@@ -155,7 +161,8 @@ class BwrapSandbox:
     def probe(self, copy, worktree, repo):
         """None when the sandbox starts with these mounts, else why not."""
         try:
-            rc, text = self.run(copy, worktree, "true", 60, None, repo)
+            with tempfile.TemporaryDirectory() as scratch:       # with every mount a command gets
+                rc, text = self.run(copy, worktree, "true", 60, scratch, repo)
         except OSError as e:
             return f"bwrap cannot be run: {e}"
         return None if rc == 0 else f"bwrap does not work here (exit {rc}): {text.strip()[-500:]}"

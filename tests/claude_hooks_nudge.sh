@@ -314,6 +314,13 @@ local_case not "$LC" $'LOCAL: refused · the worktree is not clean\n2'
 local_case not "$LC" $'LOCAL: unavailable · every tier was unavailable: model-a: busy\n1'
 local_case not "fhc-local --json --check x <t" '{"outcome": "off", "reason": "x"}'
 local_case not 'cat notes' 'LOCAL: fixed · model-a · try 1 · 312 s'
+# a mention of fhc-local is no call of it, whatever the file it reads holds
+local_case not 'cat /tmp/fhc-local.log' 'LOCAL: fixed · model-a · try 1 · 312 s'
+local_case not 'cat runs/fhc-local/result.json' $'{\n "outcome": "fixed",'
+local_case not "grep -r 'x|fhc-local --check' ." 'LOCAL: fixed · model-a · try 1 · 312 s'
+local_case not 'fhc-local --status; cat log' 'LOCAL: fixed · model-a · try 1 · 312 s'
+local_case launch 'cd x && FHC_ARM=stock ~/.local/bin/fhc-local --check "sh t.sh" <task.md' 'LOCAL: fixed · model-a · try 1 · 312 s'
+local_case launch "$LC" $'LOCAL: in the way · model-a · try 1 · 9 s\n1'
 launch_case unsure "$(nest 11)"
 launch_case unsure "$(nest 40)"
 # what the comment in fhc-scope.sh says is not seen; a case that starts to be seen belongs in the list above, and out of the comment

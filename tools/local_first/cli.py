@@ -15,7 +15,8 @@ FHC_LOCAL=1 or 0 overrides "enabled" for one run.
 
 Exit status:
   0  fixed: the change is in DIR, unstaged, HEAD unmoved
-  1  not fixed, or no tier available, or DIR was changed during the run; nothing was written to DIR
+  1  not fixed, or no tier available, or DIR was changed during the run, or something ignored in DIR is where the fix
+     needs something else; nothing was written to DIR
   2  usage or setup error
   3  off, or another run is going on
   4  the run did not finish: an internal error or a signal. Nothing was written to DIR, or it was put back; if that
@@ -27,7 +28,7 @@ import sys
 import time
 
 from . import config, ladder, sandbox as sandbox_mod
-from .changes import RollbackFailed, WorktreeChanged
+from .changes import InTheWay, RollbackFailed, WorktreeChanged
 from .worktree import Refuse
 
 MAX_TASK_BYTES = 200_000
@@ -59,11 +60,16 @@ def summary(r):
             found = [x if isinstance(x, str) else f"{x[0]} ({x[1]})" for x in r[key]]
             lines.append(f"  {label}: {', '.join(found[:10])}{', ...' if len(found) > 10 else ''}")
     if r.get("ignored_dropped"):
-        lines.append(f"  new files dropped because the repository ignores them: {r['ignored_dropped']}")
+        names = r["ignored_files"]
+        lines.append(f"  new files dropped because the repository ignores them: {r['ignored_dropped']} "
+                     f"({', '.join(names[:10])}{', ...' if len(names) > 10 else ''})")
     if r["outcome"] == "fixed":
         lines.append("  the change is in the worktree, not staged")
     else:
         lines.append(f"  the worktree: {r['worktree']}")
+    if r.get("git_runs"):
+        lines.append(f"  WARNING: git can run these changed files by itself, outside the sandbox (hooks, filters): "
+                     f"{', '.join(r['git_runs'][:10])}. Read the saved diff before any git command here")
     if r.get("diff"):
         lines.append(f"  {'diff' if r['outcome'] == 'fixed' else 'diff of the last try'}: {r['diff']}")
     if r["outcome"] != "fixed" and r.get("last_check_log"):
@@ -122,7 +128,8 @@ def main(argv, sandbox=None):
         return 2
 
     result = {"outcome": "error", "reason": None, "tier": None, "try": None, "seconds": 0, "tries": [], "skipped": [],
-              "protected_touched": [], "dropped": [], "ignored_dropped": 0, "stop_problems": [], "diff": None,
+              "protected_touched": [], "dropped": [], "ignored_dropped": 0, "ignored_files": [],
+              "git_runs": [], "stop_problems": [], "diff": None,
               "worktree": "not written", "out": out}
     signals = ladder.Signals()
     start = time.time()
@@ -136,6 +143,7 @@ def main(argv, sandbox=None):
             run.run(data.decode("utf-8", "replace"), args.check, directory, args.protect)
         finally:
             signals.shield()
+            signals.ignore()
     except ladder.Busy as e:
         result.update(outcome="busy", reason=str(e))
     except ladder.ServerLost as e:
@@ -143,9 +151,12 @@ def main(argv, sandbox=None):
     except WorktreeChanged as e:
         result.update(outcome="worktree_changed", reason=f"the check passed, but the worktree was changed during the "
                       f"run, so the fix was not written to it ({e})")
+    except InTheWay as e:
+        result.update(outcome="in_the_way", reason=f"the check passed, but the fix was not written: {e} is ignored or "
+                      "untracked, or an empty folder, and the fix needs something else there")
     except RollbackFailed as e:
         result.update(outcome="error", worktree=f"PARTLY WRITTEN, compare it with HEAD: {e}",
-                      reason="writing the fix failed, and so did undoing it")
+                      reason="writing the fix was stopped, and not all of it could be undone")
     except ladder.Interrupted as e:
         result.update(outcome="interrupted", reason=f"signal {e.args[0]}")
     except Refuse as e:

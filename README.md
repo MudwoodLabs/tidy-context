@@ -47,7 +47,7 @@ and a weekly audit. `FHC_NO_CLAUDE_HOOKS=1 fhc-update --links` skips this step.
 | Hook (event) | What it does in a directory in scope |
 |---|---|
 | `fhc-delegate-guard.sh` (PreToolUse, Bash) | refuses a test run (pytest, npm test, vitest, ...) and says to hand it to fhc; `FHC_ARM=stock CMD` runs it anyway. It does not look at quoting, so `fhc-local --check 'cd a && pytest'` needs that prefix too |
-| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`). Only a command that launches fhc (`fhc ... -p` or `fhc-sub`), or an `fhc-local` run whose output says that a local model worked on the task, restarts the count; a quoted mention, `fhc --help`, loading the skill, or `fhc-local` when it is off or busy does not |
+| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`). Only a command that launches fhc (`fhc ... -p` or `fhc-sub`), or a call of `fhc-local` whose output says that a local model worked on the task, restarts the count; a mention (quoted, or in a file name), `fhc --help`, loading the skill, or `fhc-local` when it is off or busy does not. Claude Code runs no such hook for a failed command, so an `fhc-local` run that exits 1 (not fixed) normally does not restart it either |
 | `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one, or made 8 or more (`FHC_NUDGE_WHY_MIN`) with no fhc launch seen and its last `Ran on:` line says stock with a `why:` in which it recognises none of the known reasons (list at the top of the script; "browser" needs a browser tool call in the turn). The last rule is off when the mode is `stock` |
 | `fhc-delegate-reminder.sh` (SessionStart) | one line of context: delegable work goes through the skill |
 
@@ -411,14 +411,18 @@ never calls Claude itself. It needs Linux with [bubblewrap](https://github.com/c
 checkout. Afterwards its changes are collected by comparing that copy with the originals, and the check runs in a
 fresh copy that has exactly those changes, so what is checked is what you get. Only after a pass, and only if your
 worktree is still clean and at the same commit, are the changes written to it: all of them, or on an error or a
-signal none. They are left **unstaged** (new files untracked) and HEAD does not move. In every other case your
-worktree was only read.
+signal none. Each file is checked again just before it is written. If you save one while that happens, the files
+already written are put back, your edit stays, and a file you changed after it was written is left as it is and named.
+(An edit that lands between that last check and the write itself can still be lost.) The changes are left **unstaged**
+(new files untracked) and HEAD does not move. A run that stops before the write only reads your worktree.
 
-Not taken over, and listed in the output: changes to `--protect` paths (relative to the worktree), to
+Not taken over, and named in the output (the first 10): changes to `--protect` paths (relative to the worktree), to
 `.gitattributes`, `.gitmodules` and `.gitignore` files, `.git` entries, symlinks that lead out of the tree, anything
-that is not a file or symlink, files over 10 MB, and new files that your ignore rules ignore (as a number). Empty
-folders and modes other than the executable bit are not taken over either. A try that changes more than 2000 files or
-50 MB fails.
+that is not a file or symlink, file contents over 10 MB, and new files that your ignore rules ignore. When a tracked
+file is gone and a file that was left out has the same content (a rename to such a name), the tracked file stays; a
+file that was renamed **and** edited is not recognised, so read the list. Empty folders and modes other than the
+executable bit are not taken over either. A try that changes more than 2000 files or 50 MB fails. If an ignored file or
+an empty folder of yours is where the fix needs something else, nothing is written and the output names it.
 
 The model's commands and the check run in a sandbox: no network, a cleared environment, the copy writable at your
 worktree's path, `/usr` and `/etc` and the configured `ro_binds` read-only, and nothing else of your home folder, your
@@ -428,7 +432,7 @@ the check needs (a virtualenv, `node_modules`) has to lie outside the worktree a
 | Exit status | |
 |---|---|
 | 0 | fixed: the change is in the worktree |
-| 1 | not fixed, no tier available, or the worktree was changed during the run (the diff is saved); nothing was written |
+| 1 | not fixed, no tier available, the worktree was changed during the run, or something ignored is in the way (the diff is saved); nothing was written |
 | 2 | usage or setup error |
 | 3 | off, or another run is going on |
 | 4 | the run did not finish: an internal error or a signal. Nothing was written, or it was put back; if that failed, the output says so |
@@ -466,15 +470,19 @@ not down afterwards. A `start` that exits nonzero is taken to have started nothi
 something answers at the URL all the same, that is reported. If a server disappears during a try, the whole run stops
 and no other tier is started. One run at a time per machine (`~/.cache/fhc/local.lock`, or `$FHC_LOCAL_LOCK`). `repos`
 entries apply to every worktree of the repository at `path`. Results, diffs, check output and transcripts go to
-`~/.cache/fhc/local-runs/` (or `--out`); `diff.patch` applies to HEAD with `git apply`, except to files that a git
-filter (e.g. LFS) changes on checkout.
+`~/.cache/fhc/local-runs/` (or `--out`). `diff.patch` applies to HEAD with `git apply`, except to files that git
+converts on checkout (a filter such as LFS, `ident`, `working-tree-encoding`); with CRLF checkouts `git apply --cached`
+fails too.
 
-Limits: the check runs the model's code, which can do what any code in that process can, so read the diff. Read it
-before you run the code or `git add` it: a git filter that runs a script of the repository would run the model's
-version of that script, outside any sandbox. A command
+Limits: the check runs the model's code, which can do what any code in that process can, so read the diff. Read the
+saved `diff.patch`, **before** you run the code or any git command in the worktree: git runs hooks (at `git commit`) and
+filters (even at `git diff` or `git status`) outside any sandbox, and if they are scripts of the repository it runs the
+model's version of them. The output warns when a delivered file is below `core.hooksPath` or named in a filter, diff or
+fsmonitor command; it does not see a script that such a hook or command calls in turn. `--protect` the whole test
+folder, not only the test file: a new file beside it can shadow it (`t/test_x/__init__.py` over `t/test_x.py`). A command
 can write files of up to 1 GiB each; the number of files, the disk space they take together, memory and processes are
 not limited. Worktrees with submodules, nested repositories, or files marked `skip-worktree` (sparse checkouts) or
-`assume-unchanged` are refused. SIGKILL cannot be caught: a server this run started then keeps running, private copies
+`assume-unchanged` are refused, as is a worktree under `/scratch`. SIGKILL cannot be caught: a server this run started then keeps running, private copies
 stay in `~/.cache/fhc/local-work/`, and if it hits while the change is being written, part of it is in the worktree.
 
 ## How it works

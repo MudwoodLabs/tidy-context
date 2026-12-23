@@ -43,9 +43,10 @@ lcall() { jq -nc --arg i "$1" --arg c "$2" '{type:"assistant",message:{content:[
 { lcall a 'fhc-local --check x <t.md' $'LOCAL: fixed · model-a · try 1 · 3 s\n  x'
   lcall b 'cd x && ~/bin/fhc-local --check x' $'Exit code 1\nLOCAL: not fixed · model-a · try 2 · 3 s' '[{type:"text",text:$o}]'
   lcall c 'fhc-local --check x <t.md' 'LOCAL: off (no config file at /x); nothing was done'
-  lcall d 'cat notes' 'LOCAL: fixed · model-a · try 1 · 3 s'; } >"$W/lc/proj/l.jsonl"
+  lcall d 'cat notes' 'LOCAL: fixed · model-a · try 1 · 3 s'
+  lcall e 'cat /tmp/fhc-local.log' 'LOCAL: fixed · model-a · try 1 · 3 s'; } >"$W/lc/proj/l.jsonl"
 out="$("$A" --projects "$W/lc" --log "$W/log.jsonl" --stdout)"
-chk "fhc-local runs count when a model worked, not when off" 1 "$(grep -c '^Totals over non-headless sessions (1): hands-on 4, fhc runs 2,' <<<"$out")"
+chk "fhc-local runs count when a model worked, not when off" 1 "$(grep -c '^Totals over non-headless sessions (1): hands-on 5, fhc runs 2,' <<<"$out")"
 kind w1 sdk task_notification; kind w2 sdk peer; kind w3 peer; kind w4 human sdk task_notification; kind w5 task_notification
 out="$("$A" --projects "$W/k" --log "$W/log.jsonl" --stdout)"
 chk "kinds by turnOrigin" "headless unknown unknown human unknown" \

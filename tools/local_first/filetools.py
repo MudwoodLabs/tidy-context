@@ -134,6 +134,8 @@ class Tools:
             return f"error: {path} is too large to edit"
         with open(full, "rb") as f:
             text = f.read().decode("utf-8")
+        if "\r\n" in text and (old_string not in text or text.count("\r\n") == text.count("\n")):
+            old_string, new_string = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old_string, new_string))
         n = text.count(old_string)
         if n == 0:
             return f"error: old_string not found in {path} (it must match exactly); no change made"

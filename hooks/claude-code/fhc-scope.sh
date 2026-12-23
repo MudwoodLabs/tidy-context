@@ -89,6 +89,8 @@ fhc_guarded() { # $1 = directory
 # script argument (bash <<E, env X=1 sh -s <<E) are code. Before fhc it accepts assignments (also VAR=), shell keywords,
 # and env, nohup, setsid, timeout and the like with their options; `command -v` and `command -V` only look a name up.
 # fhc may carry a path. fhc-local is no launch here: the command does not show whether it was off or busy (_FHC_LOCAL_RAN).
+# fhc_local_call COMMAND: the same statuses, for a call of fhc-local at a command position (not with --status or
+# --help). What is listed under "Not seen" below holds for it too, and `python3 tools/fhc-local` is not seen either.
 # Not seen (status 1): a launch
 #   - inside a script or a function defined elsewhere, or through an alias or a variable ($F -p x);
 #   - behind another program (ssh host 'fhc -p x', xargs fhc -p, python3 -c);
@@ -98,7 +100,7 @@ fhc_guarded() { # $1 = directory
 #     letters fhc in a row (f""hc).
 # shellcheck disable=SC2034  # read by fhc-nudge-counter.sh
 # What fhc-local prints (its summary, or --json) when a local model did work on the task. fhc-audit.py has the same.
-_FHC_LOCAL_RAN='^LOCAL: (fixed|not fixed|server lost|worktree changed) · |^ "outcome": "(fixed|not_fixed|server_lost|worktree_changed)"'
+_FHC_LOCAL_RAN='^LOCAL: (fixed|not fixed|server lost|worktree changed|in the way) · |^ "outcome": "(fixed|not_fixed|server_lost|worktree_changed|in_the_way)"'
 # shellcheck disable=SC2016  # awk code: nothing in it is meant for the shell
 _FHC_LAUNCH_AWK='
 function base(x) { sub(/^.*\//, "", x); return x }
@@ -166,6 +168,11 @@ function check(w, k,  i, j, b, o) {   # one simple command, as words; returns 1 
   } else if (b == "eval") {
     o = ""; for (j = i + 1; j <= k; j++) o = o " " w[j]
     run(o)
+  } else if (WANT == "local") {
+    if (b == "fhc-local") {
+      for (j = i + 1; j <= k; j++) if (w[j] == "--help" || w[j] == "-h" || w[j] == "--status") return 0
+      FOUND = 1
+    }
   } else if (b == "fhc" || b == "fhc-sub") {
     for (j = i + 1; j <= k; j++) {
       if (w[j] == "--help" || w[j] == "-h") return 0
@@ -241,4 +248,9 @@ END { run(text); exit FOUND ? 0 : UNSURE ? 2 : 1 }'
 fhc_launch() { # $1 = command line. 0 launch, 1 none, anything else: cannot tell
   case "${1:-}" in *fhc*) ;; *) return 1;; esac
   LC_ALL=C awk "$_FHC_LAUNCH_AWK" <<<"$1" 2>/dev/null
+}
+
+fhc_local_call() { # $1 = command line. 0 it calls fhc-local, 1 not, anything else: cannot tell
+  case "${1:-}" in *fhc-local*) ;; *) return 1;; esac
+  LC_ALL=C awk -v WANT=local "$_FHC_LAUNCH_AWK" <<<"$1" 2>/dev/null
 }

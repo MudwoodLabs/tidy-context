@@ -2,6 +2,7 @@
 even to the index (GIT_OPTIONAL_LOCKS=0), and nothing a model wrote is in it while git runs."""
 import os
 import re
+import shlex
 import subprocess
 
 GIT_TIMEOUT = 120
@@ -79,6 +80,27 @@ class Worktree:
         if self.git("rev-parse", "HEAD").strip() != self.head:
             return "HEAD moved"
         return self.dirty()
+
+    def run_by_git(self, paths):
+        """Which of `paths` this repository's git may run by itself, outside the sandbox: those below core.hooksPath,
+        and those that are a word of a configured filter, diff or fsmonitor command. A script that such a command or
+        hook calls in turn is not seen."""
+        def config(*args):
+            return self.git("config", *args, ok=(0, 1))
+
+        hooks = os.fsdecode(config("--type=path", "--get", "core.hooksPath")).rstrip("\n")
+        hooks = hooks and os.path.normpath(os.path.join(self.root, hooks))
+        named = set()
+        for entry in items(config("-z", "--get-regexp", r"^(filter\..*\.(clean|smudge|process)|"
+                                  r"diff\..*\.(command|textconv)|diff\.external|core\.fsmonitor)$")):
+            command = entry.partition("\n")[2]
+            try:
+                words = shlex.split(command)
+            except ValueError:
+                words = command.split()
+            named.update(os.path.normpath(os.path.join(self.root, w)) for w in words)
+        full = {p: os.path.join(self.root, p) for p in sorted(paths)}
+        return [p for p, f in full.items() if f in named or hooks and (f + "/").startswith(hooks + "/")]
 
     def ignored(self, paths):
         """Which of `paths` this repository's ignore rules (as they are in the user's worktree) ignore."""

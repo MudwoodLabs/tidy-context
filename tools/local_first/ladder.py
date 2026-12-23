@@ -15,7 +15,7 @@ from .server import Server
 from .worktree import Refuse, Worktree, git
 
 FEEDBACK_CHARS = 3000
-EXIT = {"fixed": 0, "not_fixed": 1, "unavailable": 1, "server_lost": 1, "worktree_changed": 1,
+EXIT = {"fixed": 0, "not_fixed": 1, "unavailable": 1, "server_lost": 1, "worktree_changed": 1, "in_the_way": 1,
         "refused": 2, "busy": 3, "off": 3, "error": 4, "interrupted": 4}
 
 
@@ -65,6 +65,12 @@ class Signals:
 
     def shield(self):
         self.done = True
+
+    def ignore(self):
+        """For the end of the process: Python's shutdown gives handled signals back their default, which kills, and
+        leaves ignored ones ignored."""
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
 
 
 def lock(path):
@@ -196,10 +202,13 @@ class Run:
         why = self.wt.moved()
         if why:
             raise changes.WorktreeChanged(why)
+        runs = self.wt.run_by_git(change_set)
         with self.signals.deferred():
-            changes.deliver(self.wt.root, change_set, self.originals, self.signals.check)
-            self.signals.shield()            # it is done: a signal that comes now changes nothing
-            self.result.update(outcome="fixed", worktree="fixed")
+            try:
+                changes.deliver(self.wt.root, change_set, self.originals, self.signals.check)
+            finally:                         # written, put back or not: a signal that comes now must not replace that
+                self.signals.shield()
+            self.result.update(outcome="fixed", worktree="fixed", git_runs=runs[:200])
 
     def one_try(self, tier, attempt, task, check, feedback):
         """(change set or None, feedback for the next try)."""
@@ -245,7 +254,8 @@ class Run:
         if found.dropped:
             said += "Also dropped: " + ", ".join(f"{p} ({why})" for p, why in found.dropped[:10]) + ". "
         if found.ignored:
-            said += f"{found.ignored} new files were dropped because the repository ignores them. "
+            said += (f"{len(found.ignored)} new files were dropped because the repository ignores them: "
+                     f"{', '.join(found.ignored[:10])}. ")
         return None, said + f"The check's output ended with:\n```\n{text[-FEEDBACK_CHARS:]}\n```"
 
     def agent(self, tier, prompt, copy, scratch, start, row, folder):
@@ -270,4 +280,5 @@ class Run:
         r = self.result
         r["protected_touched"] = sorted(set(r["protected_touched"]) | set(found.protected))[:200]
         r["dropped"] = [list(x) for x in sorted({tuple(x) for x in r["dropped"]} | set(found.dropped))][:200]
-        r["ignored_dropped"] += found.ignored
+        r["ignored_dropped"] += len(found.ignored)
+        r["ignored_files"] = sorted(set(r["ignored_files"]) | set(found.ignored))[:200]

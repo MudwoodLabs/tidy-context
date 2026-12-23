@@ -31,6 +31,10 @@ class WorktreeChanged(Exception):
     pass
 
 
+class InTheWay(Exception):
+    """Something git does not show (ignored, or an empty folder) stands where the change needs something else."""
+
+
 class RollbackFailed(Exception):
     pass
 
@@ -138,12 +142,14 @@ def protected_paths(root, paths, manifest):
     return out
 
 
-def scan(root, limit):
-    """({path: lstat} of everything but folders, [(path, why it is left out)]). Never follows a link. Gives the owner
-    permissions back where a command took them away, so nothing hides."""
-    found, left_out, stack, seen = {}, [], [""], 0
+def scan(root, limit, tracked_folders):
+    """(found, hidden, [(path, why it is left out)], unseen). found: {path: lstat} of everything but folders; hidden:
+    the same for what lies in a left out place; unseen: folders that could not be read to the end, so nothing below
+    them counts as deleted. Never follows a link. Gives the owner permissions back where a command took them away, so
+    nothing hides."""
+    found, hidden, left_out, unseen, stack, seen = {}, {}, [], set(), [("", False)], 0
     while stack:
-        rel = stack.pop()
+        rel, out = stack.pop()
         full = os.path.join(root, rel)
         try:
             mode = stat.S_IMODE(os.lstat(full).st_mode)
@@ -156,19 +162,20 @@ def scan(root, limit):
                         raise TooMuch(f"the try left more than {limit} files and folders")
                     child = f"{rel}/{e.name}" if rel else e.name
                     folder = e.is_dir(follow_symlinks=False)
-                    if is_git_name(e.name):
-                        left_out.append((child, "a .git entry"))
-                    elif folder and e.name.lower() in SPECIAL:
-                        left_out.append((child, "a git settings file"))
-                    elif folder:
-                        stack.append(child)
-                    else:
-                        st = found[child] = e.stat(follow_symlinks=False)
-                        if stat.S_ISREG(st.st_mode) and not st.st_mode & 0o400:
-                            os.chmod(os.path.join(root, child), stat.S_IMODE(st.st_mode) | 0o400)
+                    why = ("a .git entry" if is_git_name(e.name) else "a git settings file"
+                           if folder and e.name.lower() in SPECIAL and child not in tracked_folders else None)
+                    if why and not out:
+                        left_out.append((child, why))
+                    if folder:
+                        stack.append((child, out or bool(why)))
+                        continue
+                    st = (hidden if out or why else found)[child] = e.stat(follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode) and not st.st_mode & 0o400:
+                        os.chmod(os.path.join(root, child), stat.S_IMODE(st.st_mode) | 0o400)
         except OSError as e:                      # e.g. a path longer than the system accepts
+            unseen.add(rel)
             left_out.append((rel[:200], f"cannot be read ({e.strerror})"))
-    return found, left_out
+    return found, hidden, left_out, unseen
 
 
 def leaves_tree(rel, target):
@@ -179,14 +186,33 @@ def leaves_tree(rel, target):
     return target.startswith("/") or ".." in parts[up:] or up > rel.count("/")
 
 
+def by_content(root, files, sizes):
+    """{(kind, content): path} of the links, and of the regular files that have one of these sizes."""
+    index = {}
+    for rel, st in sorted(files.items()):
+        full = os.path.join(root, rel)
+        try:
+            if stat.S_ISLNK(st.st_mode):
+                index.setdefault(("link", os.readlink(full)), rel)
+            elif stat.S_ISREG(st.st_mode) and st.st_size in sizes:
+                index.setdefault(("file", digest(full)), rel)
+        except OSError:
+            pass
+    return index
+
+
 def collect(root, originals, protect, ignored):
     """The changes between the originals and the copy at `root`. ignored(paths) -> those the repository ignores; it is
-    asked about new files only, because a tracked file is never ignored."""
+    asked about new files only, because a tracked file is never ignored.
+
+    A tracked file is deleted only when it is gone from a folder that could be read, and no file that was left out has
+    its content: a rename whose new name is left out keeps the old one."""
     manifest = originals.manifest
-    found, dropped = scan(root, MAX_SCAN + 2 * len(manifest))
+    found, hidden, dropped, unseen = scan(root, MAX_SCAN + 2 * len(manifest), {a for r in manifest for a in ancestors(r)})
     new = [rel for rel in found if rel not in manifest]
     skip = ignored(new)
-    changed = [rel for rel in manifest if rel not in found or not originals.same(rel, root)]
+    changed = [rel for rel in manifest if (not originals.same(rel, root) if rel in found
+                                           else unseen.isdisjoint(["", rel, *ancestors(rel)]))]
     changed += [rel for rel in new if rel not in skip]
     changes, touched, total = {}, [], 0
     for rel in sorted(changed):
@@ -201,7 +227,7 @@ def collect(root, originals, protect, ignored):
         if rel not in found:
             changes[rel] = None
             continue
-        st, full = found[rel], os.path.join(root, rel)
+        st, full, o = found[rel], os.path.join(root, rel), manifest.get(rel)
         if stat.S_ISLNK(st.st_mode):
             target = os.readlink(full)
             if leaves_tree(rel, target):
@@ -210,6 +236,8 @@ def collect(root, originals, protect, ignored):
                 changes[rel] = Change("link", False, target)
         elif not stat.S_ISREG(st.st_mode):
             dropped.append((rel, "not a file, folder or symlink"))
+        elif o and o.kind == "file" and st.st_size == o.size and digest(full) == o.digest:
+            changes[rel] = Change("file", bool(st.st_mode & 0o100), None)       # only the executable bit
         elif st.st_size > MAX_FILE:
             dropped.append((rel, f"larger than {MAX_FILE} bytes"))
         else:
@@ -218,18 +246,32 @@ def collect(root, originals, protect, ignored):
                 raise TooMuch(f"the changed files hold more than {MAX_TOTAL} bytes")
             with open_regular(full) as f:
                 changes[rel] = Change("file", bool(st.st_mode & 0o100), f.read(MAX_FILE))
-    # A file cannot stand where a folder still holds files, e.g. protected ones whose deletion was dropped.
-    final = (set(manifest) | set(changes)) - {rel for rel, c in changes.items() if c is None}
-    folders = {a for rel in final for a in ancestors(rel)}
-    for rel in [r for r, c in changes.items() if c and (r in folders or final.intersection(ancestors(r)))]:
-        del changes[rel]
-        dropped.append((rel, "in the way of a file that stays"))
-    return Found(changes, touched, sorted(dropped), len(skip))
+    while True:                     # keeping a file can put it in the way of another, which is then left out
+        # A file cannot stand where a folder still holds files, e.g. protected ones whose deletion was dropped.
+        final = (set(manifest) | set(changes)) - {rel for rel, c in changes.items() if c is None}
+        folders = {a for rel in final for a in ancestors(rel)}
+        for rel in [r for r, c in changes.items() if c and (r in folders or final.intersection(ancestors(r)))]:
+            del changes[rel]
+            dropped.append((rel, "in the way of a file that stays"))
+        gone = [rel for rel, c in changes.items() if c is None]
+        if not gone:
+            break
+        left = dict(hidden)
+        left.update((r, found[r]) for r in [*skip, *touched, *(p for p, _ in dropped)] if r in found)
+        index = by_content(root, left, {manifest[r].size for r in gone})
+        kept = [(r, index[k]) for r in gone if (k := (manifest[r].kind, manifest[r].digest)) in index]
+        if not kept:
+            break
+        for rel, other in kept:
+            del changes[rel]
+            dropped.append((rel, f"kept: a file with the same content, {other}, was left out"))
+    return Found(changes, touched, sorted(dropped), sorted(skip))
 
 
-def write_change(root, rel, change, original, keep, made, removed):
+def write_change(root, rel, change, original, keep, made, removed, before=lambda rel: None, wrote=lambda rel: None):
     """Apply one change below root, never through a symlinked folder. Folders made and removed are added to the two
-    lists; a folder left empty is removed unless it is in `keep`."""
+    lists; a folder left empty is removed unless it is in `keep`. before(rel) runs just before the file is unlinked or
+    replaced, and wrote(rel) just after."""
     full = os.path.join(root, rel)
     for a in ancestors(rel):
         folder = os.path.join(root, a)
@@ -239,7 +281,9 @@ def write_change(root, rel, change, original, keep, made, removed):
         elif not stat.S_ISDIR(os.lstat(folder).st_mode):
             raise OSError(errno.ENOTDIR, "not a folder", folder)
     if change is None:
+        before(rel)
         os.unlink(full)
+        wrote(rel)
         for a in reversed(ancestors(rel)):
             folder = os.path.join(root, a)
             if a in keep or os.listdir(folder):
@@ -256,46 +300,114 @@ def write_change(root, rel, change, original, keep, made, removed):
             if bool(mode & 0o100) != change.exec:
                 mode = mode | (mode & 0o444) >> 2 if change.exec else mode & ~0o111
             with open(temp, "xb") as f:
-                f.write(change.data)
+                if change.data is None:          # the content stays
+                    with open_regular(full) as old:
+                        while block := old.read(1 << 20):
+                            f.write(block)
+                else:
+                    f.write(change.data)
             os.chmod(temp, mode)
+        before(rel)
         os.replace(temp, full)               # a new file: a hard link of the old one elsewhere keeps its content
+        wrote(rel)
     finally:
         if os.path.lexists(temp):
             os.unlink(temp)
 
 
-def apply(root, changes, originals, step=lambda: None, done=None, made=None, removed=None):
+def apply(root, changes, originals, step=lambda: None, made=None, removed=None, before=lambda rel: None,
+          wrote=lambda rel: None):
     """Write a change set below root: deletions first, then the rest. step() runs before each file and at the end."""
-    done, made, removed = (x if x is not None else [] for x in (done, made, removed))
+    made, removed = (x if x is not None else [] for x in (made, removed))
     keep = {a for rel, c in changes.items() if c for a in ancestors(rel)}
     for rel in sorted(changes, key=lambda r: (changes[r] is not None, r)):
         step()
-        done.append(rel)
-        write_change(root, rel, changes[rel], originals.manifest.get(rel), keep, made, removed)
+        write_change(root, rel, changes[rel], originals.manifest.get(rel), keep, made, removed, before, wrote)
     step()
 
 
 def deliver(root, changes, originals, step):
     """Apply the change set to the user's worktree, or leave it as it was: any error, and any exception from step(),
-    puts everything back and is raised again. WorktreeChanged: nothing was written."""
-    for rel in changes:
-        full = os.path.join(root, rel)           # (a folder may stand where a new file goes: its files go first)
-        if not (originals.same(rel, root) if rel in originals.manifest else not os.path.lexists(full) or is_folder(full)):
+    puts back what was written and is raised again. WorktreeChanged and InTheWay from the checks that come first:
+    nothing was written."""
+    check_places(root, changes, originals)
+
+    def untouched(rel):                          # again, just before the write: the user may be saving
+        if not (originals.same(rel, root) if rel in originals.manifest
+                else not os.path.lexists(os.path.join(root, rel))):
             raise WorktreeChanged(f"{rel} changed during the run")
+
     done, made, removed = [], [], []
     try:
-        apply(root, changes, originals, step, done, made, removed)
+        apply(root, changes, originals, step, made, removed, untouched, done.append)
     except BaseException:
-        undo(root, done, made, removed, originals)
+        undo(root, changes, done, made, removed, originals)
         raise
+
+
+def check_places(root, changes, originals):
+    """Raise unless every path of the change set is as it was, or free."""
+    gone = {rel for rel, c in changes.items() if c is None}
+    emptied = {a for rel in gone for a in ancestors(rel)}
+    for rel in changes:
+        full = os.path.join(root, rel)
+        if rel in originals.manifest:
+            if not (all(is_folder(os.path.join(root, a)) for a in ancestors(rel)) and originals.same(rel, root)):
+                raise WorktreeChanged(f"{rel} changed during the run")
+            continue
+        for a in ancestors(rel):
+            if a in gone:                        # a link or file that the change replaces: nothing is below it yet
+                break
+            above = os.path.join(root, a)
+            if os.path.lexists(above) and not is_folder(above):
+                raise InTheWay(a)
+        else:
+            if is_folder(full):                  # a new file or link where a folder is: it has to empty
+                other = obstacle(root, rel, gone, emptied)
+                if other:
+                    raise InTheWay(other)
+            elif os.path.lexists(full):
+                raise WorktreeChanged(f"{rel} changed during the run")
+
+
+def obstacle(root, rel, gone, emptied):
+    """What keeps the folder `rel` from being removed by the deletions, or None."""
+    if rel not in emptied:
+        return rel
+    for name in sorted(os.listdir(os.path.join(root, rel))):
+        child = f"{rel}/{name}"
+        if is_folder(os.path.join(root, child)):
+            other = obstacle(root, child, gone, emptied)
+            if other:
+                return other
+        elif child not in gone:
+            return child
+    return None
 
 
 def is_folder(full):
     return os.path.isdir(full) and not os.path.islink(full)
 
 
-def undo(root, done, made, removed, originals):
-    problems = []
+def holds(full, change, original):
+    """Whether `full` is still what writing `change` left there."""
+    if change is None:
+        return not os.path.lexists(full) or is_folder(full)
+    try:
+        st = os.lstat(full)
+        if change.kind == "link":
+            return stat.S_ISLNK(st.st_mode) and os.readlink(full) == change.data
+        if not stat.S_ISREG(st.st_mode) or bool(st.st_mode & 0o100) != change.exec:
+            return False
+        return digest(full) == (original.digest if change.data is None else hashlib.sha256(change.data).hexdigest())
+    except OSError:
+        return False
+
+
+def undo(root, changes, done, made, removed, originals):
+    """Put back the originals of the paths in `done`, unless someone changed one since it was written: that one is
+    left alone and reported."""
+    problems, back = [], []
 
     def attempt(f, *args, **kw):
         try:
@@ -303,11 +415,17 @@ def undo(root, done, made, removed, originals):
         except OSError as e:
             problems.append(str(e))
 
-    back = [rel for rel in done if rel in originals.manifest and not originals.same(rel, root)]
-    for rel in done:
-        full = os.path.join(root, rel)
-        if (rel in back or rel not in originals.manifest) and os.path.lexists(full) and not is_folder(full):
+    for rel in reversed(done):                   # what was written last goes first: a new link before what is below it
+        full, o = os.path.join(root, rel), originals.manifest.get(rel)
+        if o and originals.same(rel, root) or not o and not os.path.lexists(full):
+            continue
+        if not holds(full, changes[rel], o):
+            problems.append(f"{rel} was changed after it was written, and is left as it is")
+            continue
+        if changes[rel] is not None:
             attempt(os.unlink, full)
+        if o:
+            back.append(rel)
     for a in reversed(made):
         attempt(os.rmdir, os.path.join(root, a))
     for a, mode in reversed(removed):
