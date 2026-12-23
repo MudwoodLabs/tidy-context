@@ -1,10 +1,13 @@
-"""HTTP with a deadline for the whole exchange, and a tier's model server: is it up, is it busy, start and stop."""
+"""HTTP with a deadline for the whole exchange, and a tier's model server: is it up, is it busy, start and stop.
+Also the gate, a command run the same way as start."""
+import contextlib
 import http.client
 import json
 import os
 import signal
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -79,9 +82,59 @@ def busy(url):
         return False
 
 
+def shell(cmd, timeout, out, check=lambda: None, env=None):
+    """Exit code of `cmd`, None on timeout, when its whole process group is killed. Output goes to the file `out`, so a
+    server it leaves running can hold it. It runs outside the sandbox, so from / and not from a folder that may hold
+    someone else's files.
+
+    No signal handler may raise in here: one that does inside Popen() leaves the command running, and inside Popen's
+    wait or poll it can leave Popen's lock held, so that the next wait() never returns. A caller with such handlers
+    holds them back (ladder.Signals.deferred) and passes `check`, which raises a waiting signal between two polls."""
+    p = subprocess.Popen(["bash", "-c", cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                         start_new_session=True, cwd="/", env=env)
+    try:
+        end = time.monotonic() + timeout
+        while p.poll() is None and time.monotonic() < end:
+            check()
+            time.sleep(0.02)
+        return p.poll()
+    finally:
+        if p.poll() is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+
+
+def gate(cmd, timeout, worktree, check=lambda: None):
+    """None when the config's gate command allows the run (exit 0), else why not, on one line. The command finds
+    `worktree`, a real path the caller has resolved, in FHC_LOCAL_WORKTREE. `check` as for shell()."""
+    try:
+        env = dict(os.environ, FHC_LOCAL_WORKTREE=worktree)
+        with tempfile.TemporaryFile() as out:
+            rc = shell(cmd, timeout, out, check, env)
+            if rc == 0:
+                return None
+            out.seek(0)
+            said = one_line(out.read(2000).decode("utf-8", "replace"))
+    except (OSError, ValueError) as e:
+        return f"the gate could not be started: {one_line(str(e))}"
+    why = f"the gate did not finish within {timeout} s" if rc is None else f"the gate refused, exit {rc}"
+    return f"{why}: {said}" if said else why
+
+
+def one_line(text):
+    """The first line of `text`, without control characters, at most 200 characters."""
+    line = (text.strip().splitlines() or [""])[0]
+    line = "".join(c if c.isprintable() else " " for c in line).strip()
+    return line if len(line) <= 200 else line[:200] + "..."
+
+
 class Server:
-    def __init__(self, tier, log):
-        self.tier, self.log, self.started, self.note = tier, log, False, None
+    def __init__(self, tier, log, signals=None):
+        """`signals`: the run's ladder.Signals, which wait while the start or stop command runs."""
+        self.tier, self.log, self.started, self.note, self.signals = tier, log, False, None, signals
 
     def _tail(self):
         try:
@@ -91,23 +144,12 @@ class Server:
         except OSError:
             return ""
 
-    def _shell(self, cmd, timeout):
-        """Exit code of `cmd`, None on timeout. Output goes to the log, so a server it leaves running can hold it. It
-        runs outside the sandbox, so from / and not from a folder that may hold someone else's files."""
-        with open(self.log, "ab") as out:
-            p = subprocess.Popen(["bash", "-c", cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                 start_new_session=True, cwd="/")
-            try:
-                return p.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                return None
-            finally:
-                if p.poll() is None:
-                    try:
-                        os.killpg(p.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    p.wait()
+    def _shell(self, cmd, timeout, interruptible):
+        """shell() into the log. A signal that comes while it runs is raised after the command is dead: at once when
+        `interruptible`, else when the command has ended by itself or timed out."""
+        with open(self.log, "ab") as out, self.signals.deferred() if self.signals else contextlib.nullcontext():
+            check = self.signals.check if interruptible and self.signals else lambda: None
+            return shell(cmd, timeout, out, check)
 
     def ready(self):
         """None when the server can be used, else why not."""
@@ -121,7 +163,7 @@ class Server:
             return "server down and no start command"
         end = time.time() + self.tier["start_timeout"]
         self.started = True          # from here on a signal or a timeout must stop what was begun
-        rc = self._shell(self.tier["start"], self.tier["start_timeout"])
+        rc = self._shell(self.tier["start"], self.tier["start_timeout"], True)
         if rc is None:
             return f"start command timed out: {self._tail()}"
         if rc != 0:
@@ -145,7 +187,7 @@ class Server:
         name = self.tier["name"]
         if not self.tier["stop"]:
             return f"{name}: started by this run, but there is no stop command"
-        rc = self._shell(self.tier["stop"], STOP_TIMEOUT)
+        rc = self._shell(self.tier["stop"], STOP_TIMEOUT, False)
         if rc != 0:
             return f"{name}: stop command {'timed out' if rc is None else f'exit {rc}'}"
         end = time.time() + STOP_WAIT

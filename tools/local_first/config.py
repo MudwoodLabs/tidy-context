@@ -89,18 +89,25 @@ def load(env):
     if not isinstance(raw, dict):
         raise ConfigError(f"{path}: the top level must be an object")
     for key in raw:
-        if key not in ("enabled", "tiers", "repos"):
+        if key not in ("enabled", "tiers", "repos", "gate", "gate_timeout"):
             raise ConfigError(f"{path}: unknown key {key!r}")
     if not isinstance(raw.get("enabled", False), bool):
         raise ConfigError(f"{path}: 'enabled' must be true or false")
     for key in ("tiers", "repos"):
         if not isinstance(raw.get(key, []), list):
             raise ConfigError(f"{path}: {key!r} must be a list")
+    gate, gate_timeout = raw.get("gate"), raw.get("gate_timeout", 20)
+    if "gate" in raw and not (isinstance(gate, str) and gate.strip()):
+        raise ConfigError(f"{path}: 'gate' must be a command")
+    if not isinstance(gate_timeout, NUMBER) or isinstance(gate_timeout, bool):
+        raise ConfigError(f"{path}: 'gate_timeout' must be a number")
+    if not 0 < gate_timeout <= 3600:          # also refuses Infinity and NaN, which json.load accepts
+        raise ConfigError(f"{path}: 'gate_timeout' must be greater than 0 and at most 3600 (seconds)")
     tiers = [_tier(t, i) for i, t in enumerate(raw.get("tiers", []))]
     names = [t["name"] for t in tiers]
     if len(set(names)) != len(names):
         raise ConfigError(f"{path}: two tiers have the same name")
-    return {"enabled": raw.get("enabled", False), "tiers": tiers,
+    return {"enabled": raw.get("enabled", False), "tiers": tiers, "gate": gate, "gate_timeout": gate_timeout,
             "repos": [_repo(r, i) for i, r in enumerate(raw.get("repos", []))]}, path
 
 
