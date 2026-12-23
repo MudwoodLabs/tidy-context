@@ -1,13 +1,9 @@
 """One try: a tool loop against an OpenAI-compatible chat endpoint (llama-server)."""
-import http.client
 import json
-import socket
 import time
-import urllib.error
-import urllib.request
 
 from .filetools import TOOL_DEFS
-from .server import opener
+from .server import NoReply, exchange
 
 MAX_RECOVERIES = 3
 MAX_REPLY_BYTES = 20_000_000
@@ -38,27 +34,22 @@ class BadResponse(Exception):
 def post(url, body, timeout):
     if timeout <= 0:
         raise WallTimeout()
-    req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
     try:
-        with opener().open(req, timeout=timeout) as r:
-            raw = r.read(MAX_REPLY_BYTES)
-    except urllib.error.HTTPError as e:
-        try:
-            msg = f"HTTP {e.code}: {e.read(500).decode('utf-8', 'replace')}"
-        except (OSError, http.client.HTTPException):
-            msg = f"HTTP {e.code}"
-        raise (ServerLost if e.code in (502, 503, 504) else HttpError)(msg)
-    except (socket.timeout, TimeoutError):
-        raise WallTimeout()
-    except urllib.error.URLError as e:
-        if isinstance(e.reason, (socket.timeout, TimeoutError)):
+        data = json.dumps(body).encode()
+    except RecursionError:
+        raise BadResponse("an earlier reply was nested too deeply")
+    try:
+        status, raw = exchange("POST", url, data, timeout, MAX_REPLY_BYTES)
+    except NoReply as e:
+        if e.kind == "timeout":
             raise WallTimeout()
-        raise ServerLost(str(e.reason))
-    except (OSError, http.client.HTTPException) as e:
-        raise ServerLost(repr(e))
+        raise ServerLost(str(e))
+    if status != 200:
+        msg = f"HTTP {status}: {raw[:500].decode('utf-8', 'replace')}"
+        raise (ServerLost if status in (502, 503, 504) else HttpError)(msg)
     try:
         return json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise BadResponse("the reply is not JSON")
 
 
@@ -84,7 +75,7 @@ def bad_args(raw):
     try:
         json.loads(raw)
         return False
-    except ValueError:
+    except (ValueError, RecursionError):
         return True
 
 

@@ -2,9 +2,15 @@
 """fhc-local: let local models try a small fix first; see local_first/cli.py (`fhc-local --help`)."""
 import os
 import sys
+import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from local_first.cli import main  # noqa: E402
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        code = main(sys.argv[1:])
+    except Exception:
+        traceback.print_exc()
+        code = 4                 # not 1, which says "tried and not fixed"
+    sys.exit(code)

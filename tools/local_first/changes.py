@@ -1,0 +1,336 @@
+"""Private copies of the worktree's tracked files, and the changes a try made to one.
+
+A try works on a copy. What it changed is found by comparing the copy with the manifest, in Python: git never looks
+at a tree a model wrote. The change set (kept in memory, so it is capped) is then applied to a fresh copy for the
+check, and after a pass, to the user's worktree: the same change by the same code."""
+import errno
+import hashlib
+import os
+import re
+import stat
+import subprocess
+from collections import namedtuple
+
+from .worktree import Refuse, git, is_git_name
+
+MAX_FILE, MAX_TOTAL, MAX_CHANGES, MAX_SCAN = 10_000_000, 50_000_000, 2000, 200_000
+SPECIAL = (".gitattributes", ".gitmodules", ".gitignore")     # they change what git does with other files
+UMASK = os.umask(0o077)
+os.umask(UMASK)
+
+Original = namedtuple("Original", "kind mode size mtime digest")   # kind "file" or "link"; digest: a link's target
+Change = namedtuple("Change", "kind exec data")                    # data: bytes, or a link's target; None = deleted
+Found = namedtuple("Found", "changes protected dropped ignored")
+
+
+class TooMuch(Exception):
+    pass
+
+
+class WorktreeChanged(Exception):
+    pass
+
+
+class RollbackFailed(Exception):
+    pass
+
+
+def open_regular(path):
+    """A regular file for reading. Never follows a link and never waits for a FIFO's writer."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(errno.EINVAL, "not a regular file", path)
+    return os.fdopen(fd, "rb")
+
+
+def digest(path, out=None):
+    h = hashlib.sha256()
+    with open_regular(path) as f:
+        while block := f.read(1 << 20):
+            h.update(block)
+            if out:
+                out.write(block)
+    return h.hexdigest()
+
+
+def ancestors(rel):
+    parts = rel.split("/")
+    return ["/".join(parts[:i]) for i in range(1, len(parts))]
+
+
+def remove_tree(path):
+    """rm, not shutil.rmtree: it copes with any depth. A model can leave folders without permissions behind."""
+    if subprocess.run(["rm", "-rf", "--", path], capture_output=True, cwd="/").returncode:
+        subprocess.run(["chmod", "-R", "u+rwx", "--", path], capture_output=True, cwd="/")
+        subprocess.run(["rm", "-rf", "--", path], capture_output=True, cwd="/")
+
+
+class Originals:
+    """The tracked files as they are in the user's checkout (no filters run), copied once to `store`."""
+
+    def __init__(self, root, tracked, store):
+        self.store, self.manifest = store, {}
+        os.mkdir(store)
+        try:
+            for rel in tracked:
+                self.manifest[rel] = self._export(os.path.join(root, rel), rel)
+        except OSError as e:
+            raise Refuse(f"a tracked file cannot be copied: {e}")
+
+    def _export(self, src, rel):
+        dst = os.path.join(self.store, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        st = os.lstat(src)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(src)
+            os.symlink(target, dst)
+            return Original("link", 0, 0, st.st_mtime_ns, target)
+        with open(dst, "xb") as f:
+            os.chmod(dst, 0o600)
+            return Original("file", stat.S_IMODE(st.st_mode), st.st_size, st.st_mtime_ns, digest(src, f))
+
+    def put(self, rel, root):
+        """Write one original file below `root`, whose folders exist."""
+        o, src, dst = self.manifest[rel], os.path.join(self.store, rel), os.path.join(root, rel)
+        if o.kind == "link":
+            os.symlink(o.digest, dst)
+        else:
+            with open(src, "rb") as f, open(dst, "xb") as out:
+                while block := f.read(1 << 20):
+                    out.write(block)
+            os.chmod(dst, o.mode)
+        os.utime(dst, ns=(o.mtime, o.mtime), follow_symlinks=False)
+
+    def fresh(self, root, only=None):
+        """A new copy at `root` of every original file, or of those in `only`."""
+        os.mkdir(root)
+        for rel in self.manifest if only is None else only:
+            os.makedirs(os.path.join(root, os.path.dirname(rel)), exist_ok=True)
+            self.put(rel, root)
+        return root
+
+    def same(self, rel, root):
+        """Whether root/rel is still the original: kind, executable bit, content."""
+        o, full = self.manifest[rel], os.path.join(root, rel)
+        try:
+            st = os.lstat(full)
+            if o.kind == "link":
+                return stat.S_ISLNK(st.st_mode) and os.readlink(full) == o.digest
+            return (stat.S_ISREG(st.st_mode) and not (st.st_mode ^ o.mode) & 0o100 and st.st_size == o.size
+                    and digest(full) == o.digest)
+        except OSError:
+            return False
+
+
+def protected_paths(root, paths, manifest):
+    """--protect values as paths relative to root; each must name something tracked."""
+    out = []
+    for p in paths:
+        rel = os.path.relpath(os.path.normpath(os.path.join(root, p)), root)
+        if rel == "." or rel.split("/")[0] == "..":
+            raise Refuse(f"--protect {p}: it must name a file or folder inside the worktree")
+        if rel in manifest and manifest[rel].kind == "link":
+            raise Refuse(f"--protect {p}: symlinks cannot be protected, name the real path")
+        if rel not in manifest and not any(m.startswith(rel + "/") for m in manifest):
+            raise Refuse(f"--protect {p}: no such tracked file or folder")
+        out.append(rel)
+    return out
+
+
+def scan(root, limit):
+    """({path: lstat} of everything but folders, [(path, why it is left out)]). Never follows a link. Gives the owner
+    permissions back where a command took them away, so nothing hides."""
+    found, left_out, stack, seen = {}, [], [""], 0
+    while stack:
+        rel = stack.pop()
+        full = os.path.join(root, rel)
+        try:
+            mode = stat.S_IMODE(os.lstat(full).st_mode)
+            if mode & 0o700 != 0o700:
+                os.chmod(full, mode | 0o700)
+            with os.scandir(full) as entries:
+                for e in entries:
+                    seen += 1
+                    if seen > limit:
+                        raise TooMuch(f"the try left more than {limit} files and folders")
+                    child = f"{rel}/{e.name}" if rel else e.name
+                    folder = e.is_dir(follow_symlinks=False)
+                    if is_git_name(e.name):
+                        left_out.append((child, "a .git entry"))
+                    elif folder and e.name.lower() in SPECIAL:
+                        left_out.append((child, "a git settings file"))
+                    elif folder:
+                        stack.append(child)
+                    else:
+                        st = found[child] = e.stat(follow_symlinks=False)
+                        if stat.S_ISREG(st.st_mode) and not st.st_mode & 0o400:
+                            os.chmod(os.path.join(root, child), stat.S_IMODE(st.st_mode) | 0o400)
+        except OSError as e:                      # e.g. a path longer than the system accepts
+            left_out.append((rel[:200], f"cannot be read ({e.strerror})"))
+    return found, left_out
+
+
+def leaves_tree(rel, target):
+    """Whether a link at rel may lead out of the tree. '..' is only accepted at the start of the target, where it
+    climbs real folders: after a name it would depend on what that name is."""
+    parts = [p for p in target.split("/") if p not in ("", ".")]
+    up = next((i for i, p in enumerate(parts) if p != ".."), len(parts))
+    return target.startswith("/") or ".." in parts[up:] or up > rel.count("/")
+
+
+def collect(root, originals, protect, ignored):
+    """The changes between the originals and the copy at `root`. ignored(paths) -> those the repository ignores; it is
+    asked about new files only, because a tracked file is never ignored."""
+    manifest = originals.manifest
+    found, dropped = scan(root, MAX_SCAN + 2 * len(manifest))
+    new = [rel for rel in found if rel not in manifest]
+    skip = ignored(new)
+    changed = [rel for rel in manifest if rel not in found or not originals.same(rel, root)]
+    changed += [rel for rel in new if rel not in skip]
+    changes, touched, total = {}, [], 0
+    for rel in sorted(changed):
+        if any(rel == p or rel.startswith(p + "/") for p in protect):
+            touched.append(rel)
+            continue
+        if os.path.basename(rel).lower() in SPECIAL:
+            dropped.append((rel, "a git settings file"))
+            continue
+        if len(changes) >= MAX_CHANGES:
+            raise TooMuch(f"the try changed more than {MAX_CHANGES} files")
+        if rel not in found:
+            changes[rel] = None
+            continue
+        st, full = found[rel], os.path.join(root, rel)
+        if stat.S_ISLNK(st.st_mode):
+            target = os.readlink(full)
+            if leaves_tree(rel, target):
+                dropped.append((rel, "a symlink out of the tree"))
+            else:
+                changes[rel] = Change("link", False, target)
+        elif not stat.S_ISREG(st.st_mode):
+            dropped.append((rel, "not a file, folder or symlink"))
+        elif st.st_size > MAX_FILE:
+            dropped.append((rel, f"larger than {MAX_FILE} bytes"))
+        else:
+            total += st.st_size
+            if total > MAX_TOTAL:
+                raise TooMuch(f"the changed files hold more than {MAX_TOTAL} bytes")
+            with open_regular(full) as f:
+                changes[rel] = Change("file", bool(st.st_mode & 0o100), f.read(MAX_FILE))
+    # A file cannot stand where a folder still holds files, e.g. protected ones whose deletion was dropped.
+    final = (set(manifest) | set(changes)) - {rel for rel, c in changes.items() if c is None}
+    folders = {a for rel in final for a in ancestors(rel)}
+    for rel in [r for r, c in changes.items() if c and (r in folders or final.intersection(ancestors(r)))]:
+        del changes[rel]
+        dropped.append((rel, "in the way of a file that stays"))
+    return Found(changes, touched, sorted(dropped), len(skip))
+
+
+def write_change(root, rel, change, original, keep, made, removed):
+    """Apply one change below root, never through a symlinked folder. Folders made and removed are added to the two
+    lists; a folder left empty is removed unless it is in `keep`."""
+    full = os.path.join(root, rel)
+    for a in ancestors(rel):
+        folder = os.path.join(root, a)
+        if change and not os.path.lexists(folder):
+            os.mkdir(folder)
+            made.append(a)
+        elif not stat.S_ISDIR(os.lstat(folder).st_mode):
+            raise OSError(errno.ENOTDIR, "not a folder", folder)
+    if change is None:
+        os.unlink(full)
+        for a in reversed(ancestors(rel)):
+            folder = os.path.join(root, a)
+            if a in keep or os.listdir(folder):
+                break
+            removed.append((a, stat.S_IMODE(os.lstat(folder).st_mode)))
+            os.rmdir(folder)
+        return
+    temp = os.path.join(os.path.dirname(full), f".fhc-local-{os.getpid()}.tmp")
+    try:
+        if change.kind == "link":
+            os.symlink(change.data, temp)
+        else:
+            mode = original.mode if original and original.kind == "file" else 0o666 & ~UMASK
+            if bool(mode & 0o100) != change.exec:
+                mode = mode | (mode & 0o444) >> 2 if change.exec else mode & ~0o111
+            with open(temp, "xb") as f:
+                f.write(change.data)
+            os.chmod(temp, mode)
+        os.replace(temp, full)               # a new file: a hard link of the old one elsewhere keeps its content
+    finally:
+        if os.path.lexists(temp):
+            os.unlink(temp)
+
+
+def apply(root, changes, originals, step=lambda: None, done=None, made=None, removed=None):
+    """Write a change set below root: deletions first, then the rest. step() runs before each file and at the end."""
+    done, made, removed = (x if x is not None else [] for x in (done, made, removed))
+    keep = {a for rel, c in changes.items() if c for a in ancestors(rel)}
+    for rel in sorted(changes, key=lambda r: (changes[r] is not None, r)):
+        step()
+        done.append(rel)
+        write_change(root, rel, changes[rel], originals.manifest.get(rel), keep, made, removed)
+    step()
+
+
+def deliver(root, changes, originals, step):
+    """Apply the change set to the user's worktree, or leave it as it was: any error, and any exception from step(),
+    puts everything back and is raised again. WorktreeChanged: nothing was written."""
+    for rel in changes:
+        full = os.path.join(root, rel)           # (a folder may stand where a new file goes: its files go first)
+        if not (originals.same(rel, root) if rel in originals.manifest else not os.path.lexists(full) or is_folder(full)):
+            raise WorktreeChanged(f"{rel} changed during the run")
+    done, made, removed = [], [], []
+    try:
+        apply(root, changes, originals, step, done, made, removed)
+    except BaseException:
+        undo(root, done, made, removed, originals)
+        raise
+
+
+def is_folder(full):
+    return os.path.isdir(full) and not os.path.islink(full)
+
+
+def undo(root, done, made, removed, originals):
+    problems = []
+
+    def attempt(f, *args, **kw):
+        try:
+            f(*args, **kw)
+        except OSError as e:
+            problems.append(str(e))
+
+    back = [rel for rel in done if rel in originals.manifest and not originals.same(rel, root)]
+    for rel in done:
+        full = os.path.join(root, rel)
+        if (rel in back or rel not in originals.manifest) and os.path.lexists(full) and not is_folder(full):
+            attempt(os.unlink, full)
+    for a in reversed(made):
+        attempt(os.rmdir, os.path.join(root, a))
+    for a, mode in reversed(removed):
+        attempt(os.mkdir, os.path.join(root, a))
+        attempt(os.chmod, os.path.join(root, a), mode)
+    for rel in back:
+        attempt(originals.put, rel, root)
+    if problems:
+        raise RollbackFailed("; ".join(problems[:5]))
+
+
+def patch(changes, originals, folder):
+    """The change set as a patch for `git apply`, made in a throwaway repository that holds only the changed files and
+    no settings of the user's: no filters, hooks or attributes."""
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1", "LC_ALL": "C"}
+    originals.fresh(folder, [rel for rel in changes if rel in originals.manifest])
+    trees = []
+    git(folder, "init", "-q", "--template=", env=env)
+    for after in (False, True):
+        if after:
+            apply(folder, changes, originals)
+        git(folder, "add", "-A", "-f", env=env)
+        trees.append(os.fsdecode(git(folder, "write-tree", env=env)).strip())
+    return git(folder, "diff", "--binary", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color", *trees,
+               env=env)

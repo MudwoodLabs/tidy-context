@@ -1,60 +1,102 @@
-"""A tier's model server: is it up, is it busy, and start/stop when this run has to."""
+"""HTTP with a deadline for the whole exchange, and a tier's model server: is it up, is it busy, start and stop."""
+import http.client
 import json
 import os
 import signal
+import socket
 import subprocess
+import threading
 import time
-import urllib.error
-import urllib.request
+from urllib.parse import urlsplit
 
-STOP_TIMEOUT = 300
-
-
-def opener():
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))     # proxy environment variables are ignored
+STOP_TIMEOUT, STOP_WAIT = 300, 30
 
 
-def health(url):
-    """"up", "down" (nothing answers), or what a server that is there answered instead."""
+class NoReply(Exception):
+    """No complete reply: "refused" (nothing listens there), "timeout", or "lost"."""
+
+    def __init__(self, kind, text):
+        super().__init__(text)
+        self.kind = kind
+
+
+def exchange(method, url, body=None, seconds=5, limit=5_000_000):
+    """(status, body). `seconds` is for everything together: a peer that trickles bytes gets no extra time. Uses no
+    proxy, whatever the environment says."""
+    end = time.monotonic() + seconds
+    u = urlsplit(url)
+    kind = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    conn, timer, expired = kind(u.hostname, u.port, timeout=max(seconds, 0.001)), None, threading.Event()
     try:
-        with opener().open(url + "/health", timeout=5) as r:
-            return "up" if r.status == 200 else f"health answered HTTP {r.status}"
-    except urllib.error.HTTPError as e:
-        return f"health answered HTTP {e.code}"
-    except urllib.error.URLError as e:
-        return "health timed out" if isinstance(e.reason, TimeoutError) else "down"
-    except TimeoutError:
-        return "health timed out"
-    except Exception:
-        return "down"
+        try:
+            conn.connect()
+        except ConnectionRefusedError as e:
+            raise NoReply("refused", str(e))
+        sock = conn.sock
+
+        def cut():
+            expired.set()
+            try:
+                sock.shutdown(socket.SHUT_RDWR)          # wakes the read below
+            except OSError:
+                pass
+
+        timer = threading.Timer(max(end - time.monotonic(), 0), cut)
+        timer.daemon = True
+        timer.start()
+        conn.request(method, u.path or "/", body, {"Content-Type": "application/json", "Connection": "close"})
+        r = conn.getresponse()
+        data = r.read(limit)
+        if expired.is_set():
+            raise NoReply("timeout", "no complete reply in time")
+        if r.length and len(data) < limit:
+            raise NoReply("lost", "the connection closed in the middle of the reply")
+        return r.status, data
+    except (OSError, http.client.HTTPException) as e:
+        late = expired.is_set() or isinstance(e, TimeoutError)
+        raise NoReply("timeout" if late else "lost", "no complete reply in time" if late else repr(e))
+    finally:
+        if timer:
+            timer.cancel()
+        conn.close()
+
+
+def health(url, seconds=5):
+    """"up"; "down" when the connection is refused; else what happened. Only "down" says that no server is there."""
+    try:
+        status, _ = exchange("GET", url + "/health", seconds=seconds)
+        return "up" if status == 200 else f"health answered HTTP {status}"
+    except NoReply as e:
+        return {"refused": "down", "timeout": "health timed out"}.get(e.kind, f"health failed: {e}")
 
 
 def busy(url):
     """True when /slots lists a slot that is processing. A server without /slots counts as not busy."""
     try:
-        with opener().open(url + "/slots", timeout=5) as r:
-            slots = json.loads(r.read(5_000_000))
+        slots = json.loads(exchange("GET", url + "/slots")[1])
         return any(isinstance(s, dict) and s.get("is_processing") for s in slots)
-    except Exception:
+    except (NoReply, ValueError, TypeError, RecursionError):
         return False
 
 
 class Server:
     def __init__(self, tier, log):
-        self.tier, self.log, self.started = tier, log, False
+        self.tier, self.log, self.started, self.note = tier, log, False, None
 
     def _tail(self):
         try:
             with open(self.log, "rb") as f:
-                return f.read()[-2000:].decode("utf-8", "replace")
+                f.seek(max(os.path.getsize(self.log) - 2000, 0))
+                return f.read(2000).decode("utf-8", "replace")
         except OSError:
             return ""
 
     def _shell(self, cmd, timeout):
-        """Exit code of `cmd`, None on timeout. Output goes to the log, so a server it leaves running can hold it."""
+        """Exit code of `cmd`, None on timeout. Output goes to the log, so a server it leaves running can hold it. It
+        runs outside the sandbox, so from / and not from a folder that may hold someone else's files."""
         with open(self.log, "ab") as out:
             p = subprocess.Popen(["bash", "-c", cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                 start_new_session=True)
+                                 start_new_session=True, cwd="/")
             try:
                 return p.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -69,9 +111,10 @@ class Server:
 
     def ready(self):
         """None when the server can be used, else why not."""
-        state = health(self.tier["url"])
+        url = self.tier["url"]
+        state = health(url)
         if state == "up":
-            return "busy (a slot is processing)" if busy(self.tier["url"]) else None
+            return "busy (a slot is processing)" if busy(url) else None
         if state != "down":
             return f"server not usable: {state}"
         if not self.tier["start"]:
@@ -83,9 +126,13 @@ class Server:
             return f"start command timed out: {self._tail()}"
         if rc != 0:
             self.started = False     # it says it did not start: whatever is there is not ours to stop
+            state = health(url)
+            if state != "down":
+                self.note = (f"{self.tier['name']}: the start command failed, but {url} now answers ({state}); "
+                             "it was not stopped")
             return f"start command failed (exit {rc}): {self._tail()}"
-        while time.time() < end:
-            if health(self.tier["url"]) == "up":
+        while (left := end - time.time()) > 0:
+            if health(url, min(left, 5)) == "up":
                 return None
             time.sleep(0.2)
         return f"server not healthy within {self.tier['start_timeout']} s of starting: {self._tail()}"
@@ -93,9 +140,17 @@ class Server:
     def stop(self):
         """Stop the server if this run started it. None, or what went wrong."""
         if not self.started:
-            return None
+            return self.note
         self.started = False
+        name = self.tier["name"]
         if not self.tier["stop"]:
-            return f"{self.tier['name']}: started by this run, but there is no stop command"
+            return f"{name}: started by this run, but there is no stop command"
         rc = self._shell(self.tier["stop"], STOP_TIMEOUT)
-        return None if rc == 0 else f"{self.tier['name']}: stop command {'timed out' if rc is None else f'exit {rc}'}"
+        if rc != 0:
+            return f"{name}: stop command {'timed out' if rc is None else f'exit {rc}'}"
+        end = time.time() + STOP_WAIT
+        while (state := health(self.tier["url"])) != "down":
+            if time.time() >= end:
+                return f"{name}: the stop command exited 0, but the server is not down after {STOP_WAIT} s: {state}"
+            time.sleep(0.2)
+        return None

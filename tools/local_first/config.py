@@ -3,6 +3,7 @@ typo cannot silently change what runs."""
 import json
 import os
 import re
+from urllib.parse import urlsplit
 
 
 class ConfigError(Exception):
@@ -46,6 +47,10 @@ def _tier(raw, i):
         raise ConfigError(f"{where}: name may hold letters, digits, '.', '_' and '-' only")
     if not re.match(r"https?://[^/\s]+", tier["url"]):
         raise ConfigError(f"{where}: url must be http://HOST:PORT")
+    try:
+        urlsplit(tier["url"]).port
+    except ValueError as e:
+        raise ConfigError(f"{where}: url: {e}")
     tier["url"] = tier["url"].rstrip("/")
     for key in POSITIVE:
         if not tier[key] > 0:
@@ -104,9 +109,12 @@ def state(env):
     override = env.get("FHC_LOCAL", "")
     if override not in ("", "0", "1"):
         raise ConfigError(f"FHC_LOCAL must be 0 or 1, not {override!r}")
+    if override == "0":              # off is off, even when the config cannot be read
+        try:
+            return False, "FHC_LOCAL=0", load(env)[0]
+        except ConfigError:
+            return False, "FHC_LOCAL=0", None
     cfg, path = load(env)
-    if override == "0":
-        return False, "FHC_LOCAL=0", cfg
     if cfg is None:
         return False, f"no config file at {path}", None
     if override != "1" and not cfg["enabled"]:

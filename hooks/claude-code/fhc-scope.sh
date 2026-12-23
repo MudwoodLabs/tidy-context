@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # fhc-scope.sh: sourced by the fhc-delegate hooks (fhc-nudge-counter.sh, fhc-nudge-stop.sh, fhc-delegate-guard.sh,
 # fhc-delegate-reminder.sh). Defines fhc_guarded DIR: status 0 when DIR is in scope ("guarded"), 1 when not, and
-# fhc_launch COMMAND: status 0 when a Bash command hands work to fhc (or fhc-local), 1 when not, else "cannot tell" (below; the
+# fhc_launch COMMAND: status 0 when a Bash command hands work to fhc, 1 when not, else "cannot tell" (below; the
 # counter and the Stop hook share it).
 #
 # Guarded, checked in this order:
@@ -81,15 +81,14 @@ fhc_guarded() { # $1 = directory
   return 0
 }
 
-# fhc_launch COMMAND: 0 when the shell command starts `fhc ... -p|--print`, or calls fhc-sub or fhc-local (not
-# `fhc-local --status`) at a command position,
+# fhc_launch COMMAND: 0 when the shell command starts `fhc ... -p|--print` or calls fhc-sub at a command position,
 # 1 when not, anything else when it cannot tell: awk could not run, or eval, sh -c and shell heredocs are nested more
 # than 10 deep. Callers must neither block nor restart a count on "cannot tell".
 # A small tokenizer, not a pattern: text inside quotes, comments and heredoc bodies is data (pgrep -f 'x|fhc|y', a brief
 # that quotes `fhc -p`), while $(...), `...`, bash -c '...', eval and the body of a heredoc given to a shell that has no
 # script argument (bash <<E, env X=1 sh -s <<E) are code. Before fhc it accepts assignments (also VAR=), shell keywords,
 # and env, nohup, setsid, timeout and the like with their options; `command -v` and `command -V` only look a name up.
-# fhc may carry a path.
+# fhc may carry a path. fhc-local is no launch here: the command does not show whether it was off or busy (_FHC_LOCAL_RAN).
 # Not seen (status 1): a launch
 #   - inside a script or a function defined elsewhere, or through an alias or a variable ($F -p x);
 #   - behind another program (ssh host 'fhc -p x', xargs fhc -p, python3 -c);
@@ -97,6 +96,9 @@ fhc_guarded() { # $1 = directory
 #   - in a $(...) or `...` inside the heredoc of a command that is not a shell (cat <<E with an unquoted E runs it);
 #   - spelled with escapes ($'\x66hc'; of the $'...' escapes only \n, \t, \\, \' and \" are decoded), or without the
 #     letters fhc in a row (f""hc).
+# shellcheck disable=SC2034  # read by fhc-nudge-counter.sh
+# What fhc-local prints (its summary, or --json) when a local model did work on the task. fhc-audit.py has the same.
+_FHC_LOCAL_RAN='^LOCAL: (fixed|not fixed|server lost|worktree changed) · |^ "outcome": "(fixed|not_fixed|server_lost|worktree_changed)"'
 # shellcheck disable=SC2016  # awk code: nothing in it is meant for the shell
 _FHC_LAUNCH_AWK='
 function base(x) { sub(/^.*\//, "", x); return x }
@@ -164,12 +166,12 @@ function check(w, k,  i, j, b, o) {   # one simple command, as words; returns 1 
   } else if (b == "eval") {
     o = ""; for (j = i + 1; j <= k; j++) o = o " " w[j]
     run(o)
-  } else if (b == "fhc" || b == "fhc-sub" || b == "fhc-local") {
+  } else if (b == "fhc" || b == "fhc-sub") {
     for (j = i + 1; j <= k; j++) {
-      if (w[j] == "--help" || w[j] == "-h" || (b == "fhc-local" && w[j] == "--status")) return 0
+      if (w[j] == "--help" || w[j] == "-h") return 0
       if (b == "fhc" && (w[j] == "-p" || w[j] == "--print")) { FOUND = 1; return 0 }
     }
-    if (b != "fhc") FOUND = 1
+    if (b == "fhc-sub") FOUND = 1
   }
   return 0
 }

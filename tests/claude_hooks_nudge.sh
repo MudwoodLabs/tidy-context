@@ -279,7 +279,7 @@ for c in 'fhc -p x' 'fhc --model opus --print "a b"' 'fhc "a; b | c" -p' 'fhc-su
          "p=\$'it\\'s'; fhc -p x" "bash -c \$'cd x\\nfhc -p y'" 'p=$"a"; fhc -p x' $'cat >b <<\'E O\'\nit\'s\nE O\nfhc -p x' $'cat >b <<$\'E\'\nit\'s\nE\nfhc -p x' \
          '$(fhc -p x)' '"$(fhc -p x)"' 'eval "$(fhc -p x)"' $'bash <<E\nfhc -p x\nE' $'cd x && env A=1 bash -s >o <<-\'E F\'\n\tcd y\n\tfhc -p x\n\tE F\nls' \
          $'bash -euo pipefail <<E | tee o\nfhc -p x\nE' "bash -euo pipefail -c 'fhc -p x'" "bash -cx 'fhc -p x'" 'command -v fhc && fhc -p x' 'command fhc -p x' 'command -p fhc -p x' \
-         'fhc --model opus -p<b' 'coproc fhc -p x' "fhc-local --check 'sh t.sh' <task.md" 'cd X && FHC_LOCAL=1 ~/bin/fhc-local --check x --protect t <b' "$(nest 10)"; do
+         'fhc --model opus -p<b' 'coproc fhc -p x' "$(nest 10)"; do
   launch_case launch "$c"
 done
 # shellcheck disable=SC2016
@@ -288,9 +288,32 @@ for c in "pgrep -f 'x|fhc|y'" "pgrep -af 'fhc -p'" 'pgrep -f "a;fhc -p b"' 'fhc-
          $'cat >b <<\'E\'\nfhc -p x\nE' $'cat >b <<-E\n\tfhc -p x\n\tE\nls' 'git log --grep "$(echo fhc -p)"' 'ls /opt/fhc/ -p' "bash -c 'echo fhc -p'" \
          "echo \$'a\\'; fhc -p b'" $'cat >b <<\'E O\'\nfhc -p x\nE O\nls' $'cat >b <<"E O"\nfhc -p x\nE O\nls' $'cat >b <<$\'E\'\nfhc -p x\nE\nls' $'cat >b <<$\'E O\'\nfhc -p x\nE O\nls' \
          $'cat >b <<E\n\tE\nfhc -p x\nE' $'bash run.sh <<E\nfhc -p x\nE' $'bash <<E\necho "fhc -p x"\nE' $'bash <<E\nls\nE\ncat <<F\nfhc -p x\nF' "bash run.sh -c 'fhc -p x'" \
-         'command -v fhc -p' 'command -V fhc -p x' 'command -pv fhc -p x' 'fhc-local --status' 'fhc-local --help' 'which fhc-local' 'cat tools/fhc-local' "echo 'fhc-local --check x'"; do
+         'command -v fhc -p' 'command -V fhc -p x' 'command -pv fhc -p x' 'fhc-local --status' 'cat tools/fhc-local' "fhc-local --check 'sh t.sh' <task.md"; do
   launch_case mention "$c"
 done
+# fhc-local counts by what it printed, not by the command: off, busy or refused means nothing was handed over
+# local_case EXPECT(launch|not) COMMAND STDOUT [RESPONSE_SHAPE]
+local_case() {
+  local sd="$W/l$n" st want="6 6 0 6 0" shape="${4:-{stdout:\$o,stderr:\"\"\}}"; n=$((n+1))
+  [ "$1" = launch ] && want="5 0 0 5 1"
+  mkdir -p "$sd/sess"; echo "5 5 0 5" >"$sd/sess/state"
+  jq -nc --arg c "$W/orig" --arg k "$2" --arg o "$3" '{session_id:"sess",cwd:$c,tool_name:"Bash",tool_input:{command:$k},tool_response:'"$shape"'}' \
+    | FHC_NUDGE_STATE_DIR="$sd" "$COUNTER" >/dev/null
+  st="$(cat "$sd/sess/state")"
+  if [ "$st" = "$want" ]; then pass=$((pass+1)); printf 'PASS fhc-local %s: %q\n' "$1" "${3:0:60}"
+  else fail=$((fail+1)); printf 'FAIL fhc-local %s: %q state=[%s]\n' "$1" "$3" "$st"; fi
+}
+LC="fhc-local --check 'sh t.sh' <task.md; echo \$?"
+local_case launch "$LC" $'LOCAL: fixed · model-a · try 1 · 312 s\n  model-a try 1: check passed\n0'
+local_case launch "$LC" $'LOCAL: not fixed · model-a · try 2 · 9 s\n1'
+local_case launch "$LC" 'LOCAL: fixed · model-a · try 1 · 312 s' '$o'
+local_case launch "fhc-local --json --check x <t" $'{\n "outcome": "fixed",\n "reason": null'
+local_case not "$LC" $'LOCAL: off (no config file at /x); nothing was done\n3'
+local_case not "$LC" $'LOCAL: busy · another fhc-local run holds /x\n3'
+local_case not "$LC" $'LOCAL: refused · the worktree is not clean\n2'
+local_case not "$LC" $'LOCAL: unavailable · every tier was unavailable: model-a: busy\n1'
+local_case not "fhc-local --json --check x <t" '{"outcome": "off", "reason": "x"}'
+local_case not 'cat notes' 'LOCAL: fixed · model-a · try 1 · 312 s'
 launch_case unsure "$(nest 11)"
 launch_case unsure "$(nest 40)"
 # what the comment in fhc-scope.sh says is not seen; a case that starts to be seen belongs in the list above, and out of the comment

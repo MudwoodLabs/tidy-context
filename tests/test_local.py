@@ -2,13 +2,15 @@
 
 The ladder tests run twice: with an unisolated stand-in for the sandbox (so they run where bubblewrap cannot, as on
 some CI machines) and with the real one. The stand-in is passed to local_first.cli.main by a small driver written
-here; nothing on the command line, in the environment or in the config can ask for it."""
+here; nothing on the command line, in the environment or in the config can ask for it. With FHC_REQUIRE_BWRAP=1 (set
+by the CI workflow on Linux) a bubblewrap that does not work is a failure, not a skip."""
 import fcntl
 import json
 import os
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,14 +18,17 @@ import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
 TOOLS = os.path.join(ROOT, "tools")
 LOCAL = os.path.join(TOOLS, "fhc-local")
 sys.path.insert(0, TOOLS)
+from local_first import agent, changes, server as server_mod  # noqa: E402
 from local_first.filetools import Tools  # noqa: E402
-from local_first.sandbox import BwrapSandbox  # noqa: E402
+from local_first.sandbox import BwrapSandbox, run_captured  # noqa: E402
+from local_first.worktree import Worktree  # noqa: E402
 
 
 def bwrap_problem():
@@ -31,8 +36,7 @@ def bwrap_problem():
         return "bwrap is not installed"
     d = tempfile.mkdtemp()
     try:
-        open(os.path.join(d, ".git"), "w").close()
-        return BwrapSandbox().probe(d, {})
+        return BwrapSandbox().probe(d, d, {})
     finally:
         shutil.rmtree(d, True)
 
@@ -40,18 +44,41 @@ def bwrap_problem():
 BWRAP_PROBLEM = bwrap_problem()
 
 DRIVER = '''
-import os, sys
+import os, signal, sys
 sys.path.insert(0, %r)
-from local_first import cli
-from local_first.sandbox import run_captured
+from local_first import changes, cli
+from local_first.sandbox import BwrapSandbox, run_captured
 
-class Unisolated:                      # TEST ONLY: runs commands on this machine, in the test's temp worktree
+class Unisolated:                      # TEST ONLY: runs commands on this machine, in the private copy
     def refuse_binds(self, *a): return None
     def probe(self, *a): return None
-    def run(self, worktree, cmd, timeout, scratch, repo):
+    def run(self, copy, worktree, cmd, timeout, scratch, repo):
         with open(os.environ["RUNNER_LOG"], "a") as f:
             f.write(repr(cmd) + "\\n")
-        return run_captured(["bash", "-c", 'cd "$1" && exec bash -c "$2"', "x", worktree, cmd], timeout)
+        return run_captured(["bash", "-c", 'cd "$1" && exec bash -c "$2"', "x", copy, cmd], timeout)
+
+def signal_me():
+    os.kill(os.getpid(), signal.SIGTERM)
+
+fault, real_write, real_summary, seen = os.environ.get("FAULT", ""), changes.write_change, cli.summary, []
+def write_change(root, *a):
+    if fault and root == os.environ["WORKTREE"]:       # the second file written to the user's worktree
+        seen.append(root)
+        if len(seen) == 2 and fault in ("write-error", "undo-error"):
+            raise OSError("planted")
+        if len(seen) == 2 and fault == "write-signal":
+            signal_me()
+    return real_write(root, *a)
+def summary(r):
+    if fault == "summary-signal":
+        signal_me()
+    return real_summary(r)
+real_put = changes.Originals.put
+def put(self, rel, root):
+    if fault == "undo-error" and root == os.environ["WORKTREE"]:
+        raise OSError("planted too")
+    return real_put(self, rel, root)
+changes.write_change, cli.summary, changes.Originals.put = write_change, summary, put
 
 sys.exit(cli.main(sys.argv[1:], sandbox=Unisolated()))
 ''' % TOOLS
@@ -69,11 +96,12 @@ DONE = {"content": "done"}
 
 class FakeLlama:
     """Answers each chat request with the next item of `script`: a message dict, or ("http", code),
-    ("raw", text), ("drop",), ("sleep", seconds), ("usage", prompt_tokens, message), ("length", message)."""
+    ("raw", text), ("drop",), ("trickle",), ("sleep", seconds), ("do", function, message), ("usage", prompt_tokens, message), ("length", message)."""
 
     def __init__(self, script=(), health=200, slots=None):
         self.script, self.health, self.slots = list(script), health, slots
         self.requests, self.paths = [], []
+        self.health_does = None                 # "drop" or "trickle" instead of an answer
         fake = self
 
         class H(BaseHTTPRequestHandler):
@@ -87,8 +115,26 @@ class FakeLlama:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def drop(self):
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+
+            def trickle(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "1000")
+                self.end_headers()
+                try:
+                    for _ in range(100):
+                        self.wfile.write(b" ")
+                        time.sleep(0.2)
+                except OSError:
+                    pass
+                self.close_connection = True
+
             def do_GET(self):
                 fake.paths.append(self.path)
+                if fake.health_does:
+                    return getattr(self, fake.health_does)()
                 if self.path == "/health":
                     self.reply(fake.health, {})
                 elif self.path == "/slots" and fake.slots is not None:
@@ -107,9 +153,13 @@ class FakeLlama:
                     if item[0] == "raw":
                         return self.reply(200, item[1].encode())
                     if item[0] == "drop":
-                        self.close_connection = True
-                        return self.connection.shutdown(socket.SHUT_RDWR)
-                    if item[0] == "sleep":
+                        return self.drop()
+                    if item[0] == "trickle":
+                        return self.trickle()
+                    if item[0] == "do":
+                        item[1]()
+                        item = item[2]
+                    elif item[0] == "sleep":
                         time.sleep(item[1])
                         item = DONE
                     elif item[0] == "usage":
@@ -148,14 +198,21 @@ def write(path, text):
 
 
 def everything(root):
-    """Every file and folder under root but .git, with its content."""
+    """Every file and folder under root but .git: content, mode, inode and modification time."""
     found = {}
     for d, dirs, files in os.walk(root):
-        for n in dirs + files:
-            p = os.path.join(d, n)
-            rel = os.path.relpath(p, root)
-            if rel != ".git":
-                found[rel] = os.readlink(p) if os.path.islink(p) else None if os.path.isdir(p) else read(p)
+        for n in dirs + files + ["."]:
+            p = os.path.normpath(os.path.join(d, n))
+            rel, st = os.path.relpath(p, root), os.lstat(p)
+            if rel == ".git":
+                continue
+            data = None
+            if stat.S_ISLNK(st.st_mode):
+                data = os.readlink(p)
+            elif stat.S_ISREG(st.st_mode):
+                with open(p, "rb") as f:
+                    data = f.read()
+            found[rel] = (data, st.st_mode, st.st_ino, st.st_mtime_ns)
     return found
 
 
@@ -182,6 +239,25 @@ class Base(unittest.TestCase):
         self.git(self.main, "worktree", "add", "-q", self.wt)
         write(os.path.join(self.wt, "ignored", "keep.txt"), "mine\n")
         self.head = self.git(self.wt, "rev-parse", "HEAD")
+        self.index = self.git(self.wt, "rev-parse", "--git-path", "index").strip()
+
+    def state(self):
+        """The worktree and its index, to the byte."""
+        with open(self.index, "rb") as f:
+            return everything(self.wt), f.read()
+
+    def commit(self, message="more"):
+        self.git(self.wt, "add", "-A")
+        self.git(self.wt, "commit", "-qm", message)
+        self.head = self.git(self.wt, "rev-parse", "HEAD")
+
+    def reset(self):
+        self.git(self.wt, "reset", "-q", "--hard")
+        self.git(self.wt, "clean", "-fdq")
+
+    def leftovers(self):
+        d = os.path.join(self.home, ".cache", "fhc", "local-work")
+        return os.listdir(d) if os.path.exists(d) else []
 
     def git(self, where, *args):
         return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-C", where, *args],
@@ -201,7 +277,8 @@ class Base(unittest.TestCase):
 
     def env(self, **extra):
         e = {k: v for k, v in os.environ.items() if not k.startswith(("FHC_", "GIT_"))}
-        e.update(HOME=self.home, FHC_LOCAL_CONFIG=self.config, FHC_LOCAL_LOCK=self.lock, RUNNER_LOG=self.runner_log)
+        e.update(HOME=self.home, FHC_LOCAL_CONFIG=self.config, FHC_LOCAL_LOCK=self.lock, RUNNER_LOG=self.runner_log,
+                 WORKTREE=self.wt)
         e.update(extra)
         return e
 
@@ -210,14 +287,15 @@ class Base(unittest.TestCase):
         return head + ["--check", check, "--worktree", worktree or self.wt, "--out", self.out, *args]
 
     def run_local(self, *args, task="Make app.txt say fixed.", env=None, **kw):
-        r = subprocess.run(self.argv(*args, **kw), input=task, capture_output=True, text=True,
+        r = subprocess.run(self.argv(*args, **kw), input=task, capture_output=True, text=True, errors="replace",
                            env=self.env(**(env or {})), timeout=120)
         path = os.path.join(self.out, "result.json")
         r.result = json.loads(read(path)) if os.path.exists(path) else None
+        self.assertEqual(self.leftovers(), [])                # whatever happened, the private copies are gone
         return r
 
     def assert_untouched(self, before):
-        self.assertEqual(everything(self.wt), before)
+        self.assertEqual(self.state(), before)
         self.assertEqual(self.git(self.wt, "status", "--porcelain"), "")
         self.assertEqual(self.git(self.wt, "rev-parse", "HEAD"), self.head)
 
@@ -258,13 +336,17 @@ class OffAndConfigTests(Base):
                           ({"tiers": [dict(good, tries=True)]}, "tries"), ({"tiers": [dict(good, tries=0)]}, "tries"),
                           ({"tiers": [{"name": "a"}]}, "url"), ({"tiers": [good, good]}, "same name"),
                           ({"repos": [{"path": "/x", "ro_bind": []}]}, "ro_bind"),
-                          ({"repos": [{"path": "/x", "env": {"A": 1}}]}, "env"), ({"enabled": True}, "no tiers")):
+                          ({"repos": [{"path": "/x", "env": {"A": 1}}]}, "env"), ({"enabled": True}, "no tiers"),
+                          ({"tiers": [dict(good, url="http://127.0.0.1:x")]}, "url")):
             write(self.config, json.dumps(cfg))
             r = self.cli("--status")
             self.assertEqual(r.returncode, 2, (cfg, r.stdout))
             self.assertIn(word, r.stderr)
         write(self.config, "{not json")
         self.assertEqual(self.cli("--status").returncode, 2)
+        self.assertEqual(self.cli("--check", "false").returncode, 2)
+        r = self.cli("--check", "false", FHC_LOCAL="0")              # off is off, whatever the file holds
+        self.assertEqual((r.returncode, "FHC_LOCAL=0" in r.stdout), (3, True), r.stderr)
 
     def test_no_option_selects_another_runner(self):
         self.configure(self.tier("model-a", free_url()))
@@ -280,7 +362,8 @@ class LadderTests(Base):
         cases = [("main checkout", {"worktree": self.main}), ("not the top", {"worktree": self.wt + "/tests"}),
                  ("already passes", {"check": "true"}), ("empty", {"task": "  \n"}),
                  ("inside the worktree", {"args": ["--protect", "../main"]}),
-                 ("no such file", {"args": ["--protect", "nope"]})]
+                 ("no such tracked file", {"args": ["--protect", "nope"]}),
+                 ("longer than", {"task": "x" * 200_001})]
         for word, kw in cases:
             r = self.run_local(*kw.pop("args", []), **kw)
             self.assertEqual(r.returncode, 2, (word, r.stdout, r.stderr))
@@ -297,19 +380,36 @@ class LadderTests(Base):
         self.assertFalse(os.path.exists(self.out))
         self.assertEqual(server.paths, [])
 
-    def test_a_filter_that_runs_a_relative_script_is_refused(self):
-        self.git(self.main, "config", "filter.x.clean", "sh tools/clean.sh")
+    def test_submodules_and_nested_repositories_are_refused(self):
         self.configure(self.tier("model-a", free_url()))
+        self.git(self.wt, "update-index", "--add", "--cacheinfo", f"160000,{self.head.strip()},sub")
+        self.git(self.wt, "commit", "-qm", "a submodule that is not checked out")
+        os.mkdir(os.path.join(self.wt, "sub"))
         r = self.run_local()
         self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertIn("relative path", r.stdout)
-
-    def test_a_nested_repository_is_refused(self):
-        self.git(self.wt, "init", "-q", os.path.join(self.wt, "ignored", "dep"))
-        self.configure(self.tier("model-a", free_url()))
+        self.assertIn("submodule", r.stdout)
+        self.git(self.wt, "reset", "-q", "--hard", self.head.strip())
+        self.git(self.wt, "init", "-q", os.path.join(self.wt, "tests"))
         r = self.run_local()
-        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("nested git repository", r.stdout)
+
+    def test_edits_that_git_status_does_not_show_are_refused_and_kept(self):
+        self.configure(self.tier("model-a", free_url()))
+        for flag in ("skip-worktree", "assume-unchanged"):
+            self.git(self.wt, "update-index", f"--{flag}", "app.txt")
+            write(os.path.join(self.wt, "app.txt"), "my own edit\n")
+            before = self.state()
+            r = self.run_local()
+            self.assertEqual(r.returncode, 2, r.stdout)
+            self.assertIn("skip-worktree or assume-unchanged", r.stdout)
+            self.assertEqual(self.state(), before)
+            self.git(self.wt, "update-index", f"--no-{flag}", "app.txt")
+            self.reset()
+
+    def test_a_home_folder_inside_the_worktree_is_refused(self):
+        self.assertIn("home folder", BwrapSandbox().refuse_binds(self.wt, self.main + "/.git", {}, self.wt + "/ignored"))
+        self.assertIsNone(BwrapSandbox().refuse_binds(self.wt, self.main + "/.git", {}, self.home))
 
     def test_first_tier_passes(self):
         a, b = self.fake(FIX, DONE), self.fake()
@@ -317,7 +417,7 @@ class LadderTests(Base):
         r = self.run_local(env={"http_proxy": free_url(), "HTTP_PROXY": free_url(), "no_proxy": ""})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(r.stdout.startswith("LOCAL: fixed · model-a · try 1"), r.stdout)
-        self.assertEqual(self.git(self.wt, "status", "--porcelain"), "M  app.txt\n")
+        self.assertEqual(self.git(self.wt, "status", "--porcelain"), " M app.txt\n")
         self.assertEqual(self.git(self.wt, "rev-parse", "HEAD"), self.head)
         res = r.result
         self.assertEqual((res["outcome"], res["tier"], res["try"], res["baseline_exit"]), ("fixed", "model-a", 1, 1))
@@ -354,52 +454,60 @@ class LadderTests(Base):
         self.assertIn("NOT-FIXED", retry)
         self.assertIn("changes were undone", b.requests[0]["messages"][0]["content"])
         self.assertFalse(os.path.exists(os.path.join(self.wt, "extra.txt")))      # each try starts clean
-        self.assertEqual(self.git(self.wt, "status", "--porcelain"), "M  app.txt\n")
+        self.assertEqual(self.git(self.wt, "status", "--porcelain"), " M app.txt\n")
 
-    def test_all_fail_restores_exactly(self):
+    def test_all_fail_leaves_the_worktree_as_it_was(self):
         messy = call("run_command", cmd="echo bad > app.txt; rm tests/data.txt; mkdir -p new/deep; echo x > new/deep/f; "
                      "echo '*' > new/.gitignore; echo y > loose.txt; ln -s /etc link; chmod -x tests; "
                      "echo more >> .gitignore; echo hidden.txt >> .gitignore; echo h > hidden.txt")
         a = self.fake(messy, DONE)
         self.configure(self.tier("model-a", a, tries=1))
-        before = everything(self.wt)
+        os.utime(os.path.join(self.wt, "app.txt"), (1e9, 1e9))      # a plain `git status` would now rewrite the index
+        before = self.state()
         r = self.run_local()
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(r.result["outcome"], "not_fixed", r.result)
-        self.assertTrue(r.result["restored"])
+        self.assertEqual(r.result["worktree"], "not written")
         self.assert_untouched(before)
-        self.assertEqual(read(os.path.join(self.wt, "ignored", "keep.txt")), "mine\n")
 
-    def test_protected_files_are_put_back_before_the_check(self):
-        cheat = call("run_command", cmd="echo true > tests/t.sh; rm tests/data.txt; echo z > tests/added.sh")
+    def test_changes_to_protected_files_are_dropped_before_the_check(self):
+        cheat = call("run_command", cmd="echo true > tests/t.sh; chmod +x tests/t.sh; rm tests/data.txt; "
+                     "echo z > tests/added.sh")
         a = self.fake(cheat, BREAK, DONE, FIX, cheat, DONE)
         self.configure(self.tier("model-a", a))
         r = self.run_local("--protect", "tests")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(r.result["tries"][0]["check_exit"], 1)                   # the real test ran
         self.assertEqual(r.result["protected_touched"], ["tests/added.sh", "tests/data.txt", "tests/t.sh"])
-        self.assertIn("protected files touched", r.stdout)
-        self.assertEqual(self.git(self.wt, "status", "--porcelain"), "M  app.txt\n")
+        self.assertIn("protected files dropped", r.stdout)
+        self.assertEqual(self.git(self.wt, "status", "--porcelain"), " M app.txt\n")
 
     def test_protected_folder_replaced_by_a_link_is_not_written_through(self):
         outside = os.path.join(self.tmp, "outside")
         write(os.path.join(outside, "t.sh"), "outside\n")
         a = self.fake(call("run_command", cmd=f"rm -r tests; ln -s {outside} tests"), DONE)
         self.configure(self.tier("model-a", a, tries=1))
-        before = everything(self.wt)
+        before = self.state()
         r = self.run_local("--protect", "tests/t.sh")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(read(os.path.join(outside, "t.sh")), "outside\n")
+        self.assertEqual(r.result["protected_touched"], ["tests/t.sh"])
+        self.assertIn(["tests", "a symlink out of the tree"], r.result["dropped"])
         self.assert_untouched(before)
 
-    def test_an_empty_diff_fails_even_when_the_check_passes(self):
-        a = self.fake(call("run_command", cmd="mkdir -p ignored; touch ignored/flag"), DONE)
-        self.configure(self.tier("model-a", a, tries=1))
-        r = self.run_local(check="test -e ignored/flag")
+    def test_no_change_fails_and_ignored_files_do_not_help_the_check(self):
+        flag = call("run_command", cmd="mkdir -p ignored; touch ignored/flag")
+        a = self.fake(flag, DONE, flag, BREAK, DONE)
+        self.configure(self.tier("model-a", a))
+        before = self.state()
+        r = self.run_local(check="test -e ignored/flag")       # true in the model's copy, in both tries
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        row = r.result["tries"][0]
-        self.assertEqual((row["check_exit"], row["reason"]), (0, "no files were changed"))
-        self.assertEqual(r.result["ignored_new"], ["ignored/flag"])
+        self.assertEqual([(t["check_exit"], t["reason"]) for t in r.result["tries"]],
+                         [(None, "no files were changed"), (1, "check failed (exit 1)")])
+        self.assertEqual(r.result["ignored_dropped"], 2)
+        self.assertIn("repository ignores", r.stdout)
+        self.assertIn("1 new files were dropped", a.requests[2]["messages"][0]["content"])
+        self.assert_untouched(before)
 
     def test_what_the_check_writes_is_not_part_of_the_change(self):
         a = self.fake(FIX, DONE)
@@ -408,21 +516,150 @@ class LadderTests(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.wt, "junk.txt")))
 
-    def test_a_nested_git_made_by_the_model_is_removed_unrun(self):
-        a = self.fake(call("run_command", cmd="git init -q sub && git -C sub config core.fsmonitor 'touch ../../pwned'"),
+    def test_the_check_has_a_time_limit(self):
+        a = self.fake(FIX, DONE)
+        self.configure(self.tier("model-a", a, tries=1, wall=2))
+        start = time.time()
+        r = self.run_local(check="sh tests/t.sh && sleep 60")
+        self.assertEqual((r.returncode, r.result["tries"][0]["reason"]), (1, "check timed out"), r.stdout + r.stderr)
+        self.assertLess(time.time() - start, 30)
+
+    def test_what_passed_is_what_is_delivered(self):
+        """A folder with its own `*` .gitignore, as virtualenv makes: the check needs it, so it has to arrive."""
+        a = self.fake(call("run_command", cmd="mkdir helper; echo '*' > helper/.gitignore; echo 7 > helper/val"),
+                      FIX, DONE)
+        self.configure(self.tier("model-a", a))
+        check = "sh tests/t.sh && test -e helper/val"
+        r = self.run_local(check=check)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(subprocess.run(["bash", "-c", check], cwd=self.wt).returncode, 0)
+        self.assertEqual(r.result["dropped"], [["helper/.gitignore", "a git settings file"]])
+        self.assertEqual(self.git(self.wt, "status", "--porcelain"), " M app.txt\n?? helper/\n")
+
+    def test_a_folder_that_ignores_itself_survives(self):
+        venv = os.path.join(self.wt, ".venv")
+        write(os.path.join(venv, ".gitignore"), "*\n")
+        write(os.path.join(venv, "lib"), "mine\n")
+        before = everything(venv)
+        a = self.fake(call("run_command", cmd="rm -rf .venv; mkdir .venv; echo x > .venv/lib; echo y > .venv/new"), BREAK,
+                      DONE, FIX, call("run_command", cmd="mkdir .venv; echo y > .venv/new"), DONE)
+        self.configure(self.tier("model-a", a))
+        r = self.run_local()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(everything(venv), before)
+        self.assertEqual(r.result["ignored_dropped"], 3)
+
+    def test_new_files_below_an_ignored_link_are_ignored(self):
+        write(os.path.join(self.wt, ".gitignore"), "ignored/\nmods\n")
+        self.commit()
+        os.symlink(self.home, os.path.join(self.wt, "mods"))
+        a = self.fake(call("write_file", path="mods/x", content="x"), FIX, DONE)
+        self.configure(self.tier("model-a", a))
+        r = self.run_local()
+        self.assertEqual((r.returncode, r.result["ignored_dropped"]), (0, 1), r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "x")))
+
+    def test_git_settings_and_repositories_made_by_the_model_run_nothing(self):
+        """A filter the user configured must not run the model's file, nor a .git the model made its settings."""
+        marker = os.path.join(self.tmp, "pwned")
+        self.git(self.main, "config", "filter.x.clean", f"sh clean.sh {marker}")
+        a = self.fake(call("run_command", cmd="echo '* filter=x' > .gitattributes; echo 'touch $1; cat' > clean.sh; "
+                           f"git init -q sub; git -C sub config core.fsmonitor 'touch {marker}'; echo x > sub/f"),
                       FIX, DONE)
         self.configure(self.tier("model-a", a))
         r = self.run_local()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.result["nested_git_removed"], ["sub/.git"])
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "pwned")))
+        self.assertEqual(r.result["dropped"], [[".gitattributes", "a git settings file"], ["sub/.git", "a .git entry"]])
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(sorted(os.listdir(self.wt)),
+                         [".git", ".gitignore", "app.txt", "clean.sh", "ignored", "sub", "tests"])
+        self.assertFalse(os.path.exists(marker))
+
+    def test_odd_files_are_dropped_without_a_hang(self):
+        odd = ("mkfifo .gitignore2 pipe tests/.gitattributes; rm .gitignore; mkfifo .gitignore; dd if=/dev/null of=big bs=1 seek=900000000 2>/dev/null; "
+               "echo x > git~1; ln -s /etc/passwd leak; ln -s ../../x up; ln -s app.txt fine; ln -s x .gitmodules; "
+               "printf '* eol=crlf working-tree-encoding=UTF-16' > .gitattributes; rm -r tests/data.txt; "
+               "mkdir -p locked/in; echo x > locked/in/f; chmod 000 locked/in locked; chmod 555 .")
+        a = self.fake(FIX, call("run_command", cmd=odd), DONE)
+        self.configure(self.tier("model-a", a))
+        start = time.time()
+        r = self.run_local()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertLess(time.time() - start, 30)
+        self.assertEqual({p for p, _ in r.result["dropped"]},
+                         {".gitignore", ".gitignore2", "pipe", "tests/.gitattributes", "big", "git~1", "leak", "up",
+                          ".gitmodules", ".gitattributes"})
+        self.assertEqual(self.git(self.wt, "status", "--porcelain", "-uall").splitlines(),
+                         [" M app.txt", " D tests/data.txt", "?? fine", "?? locked/in/f"])
+
+    def test_a_root_without_permissions_is_no_problem(self):
+        a = self.fake(call("run_command", cmd="echo x > new; chmod 000 ."), DONE, FIX, DONE)
+        self.configure(self.tier("model-a", a))
+        r = self.run_local()
+        self.assertEqual((r.returncode, r.result["tries"][0]["check_exit"]), (0, 1), r.stdout + r.stderr)
+
+    @unittest.skipIf(sys.platform == "darwin", "the file system refuses such names")
+    def test_a_name_that_is_not_utf8_does_not_break_the_report(self):
+        a = self.fake(call("run_command", cmd="mkfifo $'p\\xff'; echo x > $'f\\xff'"), FIX, DONE)
+        self.configure(self.tier("model-a", a))
+        r = self.run_local(env={"PYTHONIOENCODING": "utf-8:strict"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("LOCAL: fixed", r.stdout)
+        self.assertTrue(os.path.exists(os.path.join(os.fsencode(self.wt), b"f\xff")))
+
+    def test_a_closed_pipe_does_not_change_the_exit_status(self):
+        self.configure(self.tier("model-a", self.fake(FIX, DONE)))
+        p = subprocess.Popen(self.argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=self.env())
+        p.stdout.close()
+        p.stdin.write(b"task")
+        p.stdin.close()
+        err = p.stderr.read()
+        p.stderr.close()
+        self.assertEqual(p.wait(60), 0, err)
+
+    def test_modes_and_hard_links(self):
+        os.chmod(os.path.join(self.wt, "app.txt"), 0o600)
+        outside = os.path.join(self.tmp, "outside.txt")
+        os.link(os.path.join(self.wt, "app.txt"), outside)
+        self.configure(self.tier("model-a", self.fake(FIX, DONE)))
+        r = self.run_local()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.wt, "app.txt")).st_mode), 0o600)
+        self.assertEqual((read(outside), read(os.path.join(self.wt, "app.txt"))), ("broken\n", "fixed\n"))
+
+    def test_the_users_changes_during_a_run_are_kept(self):
+        def edit():
+            write(os.path.join(self.wt, "mine.txt"), "mine\n")
+
+        def commit():
+            edit()
+            self.commit()
+
+        def hide():
+            self.git(self.wt, "update-index", "--assume-unchanged", "app.txt")
+            write(os.path.join(self.wt, "app.txt"), "mine\n")
+
+        for what in (edit, commit, hide):
+            with self.subTest(what=what.__name__):
+                a, states = self.fake(), []
+                a.script = [FIX, ("do", lambda: (what(), states.append(self.state())), DONE)]
+                self.configure(self.tier("model-a", a))
+                r = self.run_local()
+                self.assertEqual((r.returncode, r.result["outcome"]), (1, "worktree_changed"), r.stdout + r.stderr)
+                self.assertEqual(self.state(), states[0])
+                self.assertIn(r.result["diff"], r.stdout)
+                self.assertIn("+fixed", read(r.result["diff"]))
+                self.assertEqual(self.git(self.wt, "rev-parse", "HEAD"), self.head)
+                self.git(self.wt, "update-index", "--no-assume-unchanged", "app.txt")
+                self.reset()
 
     def test_server_lost_stops_everything(self):
         for loss in (("http", 503), ("drop",)):
             with self.subTest(loss=loss):
                 a, b = self.fake(BREAK, loss), self.fake(FIX, DONE)
                 self.configure(self.tier("model-a", a), self.tier("model-b", b))
-                before = everything(self.wt)
+                before = self.state()
                 r = self.run_local()
                 self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
                 self.assertEqual(r.result["outcome"], "server_lost", r.result)
@@ -432,21 +669,29 @@ class LadderTests(Base):
 
     def test_bad_replies_do_not_crash(self):
         for reply in (("raw", "{}"), ("raw", '{"choices": []}'), ("raw", "<html>"), ("raw", '{"choices": [3]}'),
-                      ("raw", '{"choices":[{"message":{"tool_calls":[1]}}]}'), ("http", 400)):
+                      ("raw", '{"choices":[{"message":{"tool_calls":[1]}}]}'), ("raw", "[" * 200_000), ("http", 400)):
             with self.subTest(reply=reply):
                 a, b = self.fake(reply), self.fake(FIX, DONE)
                 self.configure(self.tier("model-a", a, tries=1), self.tier("model-b", b))
                 r = self.run_local()
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn(r.result["tries"][0]["caps_hit"], (["bad_response"], ["http_error"]))
-                self.git(self.wt, "reset", "-q", "--hard")
+                self.reset()
+
+    def test_deeply_nested_arguments_are_an_error_for_the_model(self):
+        deep = {"tool_calls": [{"id": "x", "function": {"name": "list_dir", "arguments": '{"path":' + "[" * 100_000}}]}
+        a = self.fake(deep, FIX, DONE)
+        self.configure(self.tier("model-a", a))
+        r = self.run_local()
+        self.assertEqual((r.returncode, len(r.result["tries"])), (0, 1), r.stdout + r.stderr)
+        self.assertIn("not valid JSON", a.requests[1]["messages"][-1]["content"])
 
     def test_context_and_tool_caps_end_the_try_and_the_check_still_runs(self):
         a = self.fake(("usage", 29500, FIX), BREAK)
         self.configure(self.tier("model-a", a))
         r = self.run_local()
         self.assertEqual((r.returncode, r.result["tries"][0]["caps_hit"], len(a.requests)), (0, ["ctx"], 1), r.stdout)
-        self.git(self.wt, "reset", "-q", "--hard")
+        self.reset()
         a = self.fake(FIX, call("list_dir"), BREAK)
         self.configure(self.tier("model-a", a, max_tools=2))
         r = self.run_local()
@@ -454,9 +699,22 @@ class LadderTests(Base):
 
     def test_wall_cap(self):
         a = self.fake(FIX, ("sleep", 20))
-        self.configure(self.tier("model-a", a, wall=3))
+        self.configure(self.tier("model-a", a, wall=2))
         r = self.run_local()
         self.assertEqual((r.returncode, r.result["tries"][0]["caps_hit"]), (0, ["wall"]), r.stdout + r.stderr)
+
+    def test_wall_cap_holds_for_a_trickled_reply_and_an_endless_search(self):
+        for last in (("trickle",), call("grep", pattern="^(a+)+$")):
+            with self.subTest(last=last):
+                write(os.path.join(self.wt, "a.txt"), "a" * 60 + "b\n")
+                self.commit()
+                self.configure(self.tier("model-a", self.fake(FIX, last), wall=2))
+                start = time.time()
+                r = self.run_local()
+                self.assertEqual((r.returncode, r.result["tries"][0]["caps_hit"]), (0, ["wall"]), r.stdout + r.stderr)
+                self.assertLess(time.time() - start, 12)
+                self.reset()
+                write(os.path.join(self.wt, "more"), last[0] if isinstance(last, tuple) else "")
 
     def test_truncation_recovery_at_most_three_times(self):
         cut = ("length", {"tool_calls": [{"id": "x", "function": {"name": "write_file", "arguments": '{"path": "a'}}]})
@@ -487,11 +745,21 @@ class LadderTests(Base):
         self.assertIn("503", why["model-c"])
         self.assertEqual(busy.requests, [])
         self.assertFalse(os.path.exists(started))
-        self.git(self.wt, "reset", "-q", "--hard")
+        self.reset()
         self.configure(self.tier("model-a", busy))
         r = self.run_local()
         self.assertEqual((r.returncode, r.result["outcome"]), (1, "unavailable"))
         self.assertIn("model-a: busy", r.stdout)
+
+    def test_a_server_that_drops_connections_is_neither_started_nor_stopped(self):
+        marker = os.path.join(self.tmp, "ran")
+        a = self.fake()
+        a.health_does = "drop"
+        self.configure(self.tier("model-a", a, start=f"touch {marker}", stop=f"touch {marker}"))
+        r = self.run_local()
+        self.assertEqual((r.returncode, r.result["outcome"]), (1, "unavailable"), r.stdout + r.stderr)
+        self.assertIn("health failed", r.result["skipped"][0]["reason"])
+        self.assertFalse(os.path.exists(marker))
 
     def test_a_held_lock_means_busy(self):
         server = self.fake()
@@ -559,8 +827,9 @@ class LadderTests(Base):
         self.assertEqual(read(stopped), "b\nc\n")
 
     def stop_by_signal(self, sig, tier, ready):
+        shutil.rmtree(self.out, True)
         self.configure(tier)
-        before = everything(self.wt)
+        before = self.state()
         p = subprocess.Popen(self.argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              text=True, env=self.env())
         self.addCleanup(lambda: p.poll() is None and p.kill())
@@ -575,7 +844,8 @@ class LadderTests(Base):
         out, err = p.stdout.read(), p.stderr.read()
         p.stdout.close()
         p.stderr.close()
-        self.assertEqual(p.returncode, 1, out + err)
+        self.assertEqual(p.returncode, 4, out + err)
+        self.assertEqual(self.leftovers(), [])
         self.assertEqual(json.loads(read(os.path.join(self.out, "result.json")))["outcome"], "interrupted")
         self.assert_untouched(before)
 
@@ -597,6 +867,13 @@ class LadderTests(Base):
         started, stopped = self.marks("model-a")
         tier = self.tier("model-a", free_url(), start=f"touch {started}; sleep 30", stop=f"touch {stopped}")
         self.stop_by_signal(signal.SIGTERM, tier, lambda: os.path.exists(started))
+        self.assertTrue(os.path.exists(stopped))
+
+    def test_sigterm_during_stop_lets_it_finish(self):
+        begun, stopped = self.marks("model-a")
+        tier = self.tier("model-a", free_url(), start="true", start_timeout=1,
+                         stop=f"touch {begun}; sleep 1; touch {stopped}")
+        self.stop_by_signal(signal.SIGTERM, tier, lambda: os.path.exists(begun))
         self.assertTrue(os.path.exists(stopped))
 
 
@@ -623,11 +900,11 @@ while True:
 class BwrapLadderTests(LadderTests):
     sandbox = "bwrap"
 
-    # These need the model's commands to reach outside the worktree, which the real sandbox stops.
+    # This needs the model's commands to reach outside the worktree, which the real sandbox stops.
     def test_protected_folder_replaced_by_a_link_is_not_written_through(self):
         a = self.fake(call("run_command", cmd="rm -r tests; ln -s /etc tests"), DONE)
         self.configure(self.tier("model-a", a, tries=1))
-        before = everything(self.wt)
+        before = self.state()
         r = self.run_local("--protect", "tests/t.sh")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assert_untouched(before)
@@ -640,6 +917,43 @@ class CheckInSandboxTests(Base):
         r = self.run_local()
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(read(self.runner_log).splitlines(), ["'sh tests/t.sh'"] * 2)    # baseline and try
+
+
+class FaultTests(Base):
+    """Faults the test driver plants while the fix is written to the user's worktree, and after."""
+
+    def faulty(self, fault, *script):
+        self.configure(self.tier("model-a", self.fake(*script), tries=1))
+        before = self.state()
+        r = self.run_local(env={"FAULT": fault})
+        return r, before
+
+    def test_an_error_or_a_signal_midway_puts_everything_back(self):
+        two = call("write_file", path="new/z.txt", content="x"), FIX, DONE
+        for fault, outcome, reason in (("write-error", "error", "planted"), ("write-signal", "interrupted", "signal")):
+            with self.subTest(fault=fault):
+                r, before = self.faulty(fault, *two)
+                self.assertEqual((r.returncode, r.result["outcome"]), (4, outcome), r.stdout + r.stderr)
+                self.assertIn(reason, r.result["reason"])
+                self.assertEqual(r.result["tries"][0]["check_exit"], 0)
+                now = self.state()
+                same = lambda s: {k: v[:2] for k, v in s[0].items()}     # app.txt is a new file with the old content
+                self.assertEqual((same(now), now[1]), (same(before), before[1]))
+                self.assertEqual(self.git(self.wt, "status", "--porcelain"), "")
+        r, _ = self.faulty("", *two)                                     # the same without a fault
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_failed_undo_is_not_reported_as_an_unchanged_worktree(self):
+        r, _ = self.faulty("undo-error", call("write_file", path="new/z.txt", content="x"), FIX, DONE)
+        self.assertEqual((r.returncode, r.result["outcome"]), (4, "error"), r.stdout + r.stderr)
+        self.assertIn("the worktree: PARTLY WRITTEN", r.stdout)
+        self.assertIn("planted too", r.stdout)
+
+    def test_a_signal_while_reporting_changes_nothing(self):
+        for script, code in (((DONE,), 1), ((FIX, DONE), 0)):
+            r, _ = self.faulty("summary-signal", *script)
+            self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+            self.assertIn("LOCAL: ", r.stdout)
 
 
 @unittest.skipIf(BWRAP_PROBLEM, f"needs a working bubblewrap: {BWRAP_PROBLEM}")
@@ -658,8 +972,10 @@ class SandboxTests(Base):
         write(os.path.join(self.home, "secret"), "SECRET-HOME")
         server = self.fake()
         port = server.url.rsplit(":", 1)[1]
-        probe = (f"cat {self.home}/secret; ls {self.main}; ls {self.main}/.git; git log --oneline; "
-                 f"echo x > .git && echo WROTE-DOTGIT; (echo > /dev/tcp/127.0.0.1/{port}) && echo NETWORK; "
+        os.mkdir(os.path.join(self.wt, "ignored", "REAL-WORKTREE"))
+        probe = (f"cat {self.home}/secret; ls {self.main}; ls {self.main}/.git; git log --oneline; cat .git; "
+                 f"ls {self.wt}/ignored; grep -qx broken {self.wt}/app.txt && echo same-path; ulimit -f; "
+                 f"tr '\\0' '\\n' < /proc/1/environ; (echo > /dev/tcp/127.0.0.1/{port}) && echo NETWORK; "
                  f"ls {os.path.expanduser('~')} && echo REAL-HOME; echo \"env=$SECRET_VAR\"; "
                  "echo ran > /scratch/x && cat /scratch/x")
         server.script = [call("run_command", cmd=probe), FIX, DONE]
@@ -669,7 +985,8 @@ class SandboxTests(Base):
         seen = server.requests[1]["messages"][-1]["content"]
         self.assertIn("\nran\n", seen)                                   # the probe did run
         self.assertIn("env=\n", seen)
-        for leak in ("SECRET-HOME", "SECRET-ENV", "WROTE-DOTGIT", "\nNETWORK", "app.txt", "HEAD\n", " base",
+        self.assertIn("\nsame-path\n1048576\n", seen)
+        for leak in ("SECRET-HOME", "SECRET-ENV", "gitdir:", "REAL-WORKTREE", "\nNETWORK", "app.txt", "HEAD\n", " base",
                      "\nREAL-HOME"):
             self.assertNotIn(leak, seen)
 
@@ -690,11 +1007,253 @@ class SandboxTests(Base):
 
     def test_binds_that_would_show_git_data_or_home_are_refused(self):
         for bind, word in ((self.main, "git data"), (os.path.join(self.main, ".git", "objects"), "git data"),
-                           (self.home, "home"), (self.tmp + "/absent", "does not exist")):
+                           (self.home, "home"), (os.path.join(self.wt, "ignored"), "overlaps"), (self.tmp + "/absent", "does not exist")):
             self.configure(self.tier("model-a", free_url()), repos=self.repos(ro_binds=[bind]))
             r = self.run_local()
             self.assertEqual(r.returncode, 2, (bind, r.stdout))
             self.assertIn(word, r.stdout)
+
+
+    def test_a_stopped_command_leaves_no_process_behind(self):
+        copy = os.path.join(self.tmp, "copy")
+        os.mkdir(copy)
+        for cmd, code in (("{ while :; do echo x >> f; done; } & sleep 60", None),
+                          ("setsid bash -c 'while :; do echo x >> f; done' >/dev/null 2>&1 & sleep 0.3", 0)):
+            for _ in range(3):
+                rc, _ = BwrapSandbox().run(copy, self.wt, cmd, 0.5, None, {})
+                size = os.path.getsize(os.path.join(copy, "f"))
+                self.assertEqual(rc, code)
+                time.sleep(0.05)
+                self.assertEqual(os.path.getsize(os.path.join(copy, "f")), size)
+
+
+class BwrapRequired(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("FHC_REQUIRE_BWRAP") == "1", "only where FHC_REQUIRE_BWRAP=1 (Linux CI)")
+    def test_bubblewrap_works_here(self):
+        self.assertIsNone(BWRAP_PROBLEM)
+
+
+class RunCapturedTests(unittest.TestCase):
+    def test_long_output_is_cut_in_the_middle_and_time_is_kept(self):
+        start = time.time()
+        rc, text = run_captured(["bash", "-c", "echo first; yes"], 1)
+        self.assertIsNone(rc)
+        self.assertLess(time.time() - start, 5)
+        self.assertTrue(text.startswith("first\ny\n"))
+        self.assertIn("[...]", text)
+        self.assertLess(len(text), 200_000)
+        rc, text = run_captured(["bash", "-c", "seq 100000; echo last; exit 3"], 30)
+        self.assertEqual((rc, text[:4], text[-5:]), (3, "1\n2\n", "last\n"))
+        self.assertEqual(run_captured(["bash", "-c", "seq 20000"], 30), (0, "".join(f"{i}\n" for i in range(1, 20001))))
+
+    def test_a_command_that_closes_its_output_still_has_a_time_limit(self):
+        start = time.time()
+        self.assertEqual(run_captured(["bash", "-c", "exec >&- 2>&-; sleep 60"], 0.5), (None, ""))
+        self.assertLess(time.time() - start, 5)
+
+
+class ServerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.fake = FakeLlama()
+        self.addCleanup(self.fake.close)
+
+    def server(self, url, **kw):
+        return server_mod.Server(dict({"name": "model-a", "url": url, "start": None, "stop": None, "start_timeout": 1},
+                                      **kw), os.path.join(self.tmp, "log"))
+
+    def test_only_a_refused_connection_is_down(self):
+        self.assertEqual(server_mod.health(self.fake.url), "up")
+        self.assertEqual(server_mod.health(free_url()), "down")
+        self.fake.health_does = "drop"
+        self.assertIn("health failed", server_mod.health(self.fake.url))
+        self.fake.health_does = "trickle"
+        start = time.time()
+        self.assertEqual(server_mod.health(self.fake.url, 1), "health timed out")
+        self.assertLess(time.time() - start, 3)
+
+    def test_start_and_stop_run_in_the_root_folder(self):
+        out = os.path.join(self.tmp, "cwd")
+        s = self.server(free_url(), start=f"pwd >> {out}", stop=f"pwd >> {out}")
+        self.assertIn("not healthy", s.ready())
+        self.assertIsNone(s.stop())
+        self.assertEqual(read(out), "/\n/\n")
+
+    def test_a_stop_that_does_not_stop_is_reported(self):
+        s = self.server(self.fake.url, stop="true")
+        s.started = True
+        with mock.patch.object(server_mod, "STOP_WAIT", 0.5):
+            self.assertIn("is not down", s.stop())
+
+    def test_a_failed_start_that_left_a_server_is_reported_and_not_stopped(self):
+        marker = os.path.join(self.tmp, "stopped")
+        s = self.server(self.fake.url, start="exit 3", stop=f"touch {marker}")
+        with mock.patch.object(server_mod, "health", side_effect=["down", "up"]):
+            self.assertIn("exit 3", s.ready())
+        self.assertIn("now answers (up); it was not stopped", s.stop())
+        self.assertFalse(os.path.exists(marker))
+
+    def test_a_reply_cut_off_in_the_middle_is_a_lost_server(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+
+            def answer():
+                c, _ = s.accept()
+                c.recv(65536)
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{")
+                c.close()
+
+            t = threading.Thread(target=answer, daemon=True)
+            t.start()
+            with self.assertRaises(agent.ServerLost):
+                agent.post(f"http://127.0.0.1:{s.getsockname()[1]}/x", {}, 10)
+            t.join(5)
+
+
+class Stop(BaseException):
+    """A signal, as ladder.Interrupted: not an Exception."""
+
+
+class ChangesTests(Base):
+    """Collecting, the patch, delivery and undoing it, on a worktree with one of each kind of file."""
+
+    def setUp(self):
+        super().setUp()
+        for rel, text in (("bin.dat", "\0\1\2"), ("run.sh", "echo\n"), ("d/one", "1\n"), ("d/two", "2\n"),
+                          ("was-file", "f\n"), ("deep/a/b", "b\n"), ("dos.txt", "a\r\nb\r\n"), ("gone", "g\n")):
+            write(os.path.join(self.wt, rel), text)
+        write(os.path.join(self.wt, ".gitattributes"), "dos.txt text eol=crlf\n")
+        os.symlink("app.txt", os.path.join(self.wt, "link"))
+        self.commit()
+        os.chmod(os.path.join(self.wt, "deep", "a"), 0o700)
+        self.tree = Worktree(self.wt)
+        self.tree.preflight()
+        self.originals = changes.Originals(self.wt, self.tree.tracked, os.path.join(self.tmp, "originals"))
+        self.copy = self.originals.fresh(os.path.join(self.tmp, "copy"))
+
+    def sh(self, script):
+        subprocess.run(["bash", "-ec", script], cwd=self.copy, check=True)
+
+    def collect(self, *protect):
+        return changes.collect(self.copy, self.originals, list(protect), self.tree.ignored)
+
+    ALL = ("printf 'x\\0y' > bin.dat; chmod +x run.sh; rm -r d; echo now-a-file > d; rm was-file; mkdir was-file; "
+           "echo in > was-file/x; rm -r deep; printf 'a\\r\\nc\\r\\n' > dos.txt; rm gone; ln -sfn tests/t.sh link; "
+           "rm app.txt; ln -s run.sh app.txt; echo '#!/bin/sh' > new.sh; chmod +x new.sh; : > empty; "
+           "printf 'no newline' > 'sp ace'; printf '\\0' > n.bin")
+
+    def content(self, root):
+        """{path: (content, executable)} without folders."""
+        return {k: (v[0], bool(v[1] & 0o100)) for k, v in everything(root).items()
+                if v[0] is not None and not k.startswith("ignored")}
+
+    def test_every_kind_of_change_is_delivered_and_the_patch_applies_to_head(self):
+        self.sh(self.ALL)
+        found = self.collect()
+        self.assertEqual((found.protected, found.dropped, found.ignored), ([], [], 0))
+        diff = os.path.join(self.tmp, "p.patch")
+        with open(diff, "wb") as f:
+            f.write(changes.patch(found.changes, self.originals, os.path.join(self.tmp, "patch")))
+        index = self.state()[1]
+        changes.deliver(self.wt, found.changes, self.originals, lambda: None)
+        self.assertEqual(self.content(self.wt), self.content(self.copy))
+        self.assertEqual(self.state()[1], index)
+        clean = os.path.join(self.tmp, "clean")
+        self.git(self.main, "worktree", "add", "-q", "--detach", clean, self.head.strip())
+        self.git(clean, "apply", diff)
+        self.assertEqual(self.content(clean), self.content(self.copy))
+
+    def test_the_users_git_settings_do_not_shape_the_patch(self):
+        write(os.path.join(self.home, ".gitconfig"), "[diff]\n noprefix = true\n external = false\n"
+              "[core]\n autocrlf = input\n[init]\n templateDir = /nonexistent\n")
+        self.sh("echo fixed > app.txt")
+        with mock.patch.dict(os.environ, HOME=self.home, GIT_DIR="/nonexistent"):
+            out = changes.patch(self.collect().changes, self.originals, os.path.join(self.tmp, "patch"))
+        self.assertIn(b"--- a/app.txt\n+++ b/app.txt\n", out)
+
+    def test_undone_at_every_step(self):
+        self.sh(self.ALL)
+        found, before = self.collect(), self.state()
+        same = lambda s: ({k: v[:2] for k, v in s[0].items()}, s[1])
+        steps = []
+        for stop_at in range(len(found.changes) + 1):
+            steps.clear()
+
+            def step():
+                steps.append(1)
+                if len(steps) > stop_at:
+                    raise Stop
+
+            with self.assertRaises(Stop):
+                changes.deliver(self.wt, found.changes, self.originals, step)
+            self.assertEqual(same(self.state()), same(before), stop_at)
+        self.assertGreater(stop_at, 12)
+
+    def test_nothing_is_written_through_a_link_or_over_something_new(self):
+        self.sh("echo x > d/one; echo y > fresh")
+        found = self.collect()
+        write(os.path.join(self.wt, "fresh"), "the user's\n")
+        before = self.state()
+        with self.assertRaises(changes.WorktreeChanged):
+            changes.deliver(self.wt, found.changes, self.originals, lambda: None)
+        self.assertEqual(self.state(), before)
+        os.unlink(os.path.join(self.wt, "fresh"))
+        outside = os.path.join(self.tmp, "outside")
+        shutil.move(os.path.join(self.wt, "d"), outside)
+        os.symlink(outside, os.path.join(self.wt, "d"))
+        with self.assertRaises(OSError):
+            changes.deliver(self.wt, found.changes, self.originals, lambda: None)
+        self.assertEqual(read(os.path.join(outside, "one")), "1\n")
+
+    def test_a_failed_undo_says_so(self):
+        self.sh("rm gone; echo x > zz")
+        found = self.collect()
+
+        def step():
+            if not os.path.exists(os.path.join(self.wt, "gone")):
+                raise Stop
+
+        with mock.patch.object(self.originals, "put", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(changes.RollbackFailed, "disk full"):
+                changes.deliver(self.wt, found.changes, self.originals, step)
+
+    def test_caps(self):
+        self.sh("echo 123456789 > big; echo 1 > s1; echo 2 > s2")
+        with mock.patch.object(changes, "MAX_FILE", 5):
+            found = self.collect()
+        self.assertEqual((sorted(found.changes), [p for p, _ in found.dropped]), (["s1", "s2"], ["big"]))
+        for name, value in (("MAX_CHANGES", 2), ("MAX_TOTAL", 12), ("MAX_SCAN", -20)):
+            with self.subTest(name), mock.patch.object(changes, name, value), self.assertRaises(changes.TooMuch):
+                self.collect()
+        self.assertEqual(len(self.collect().changes), 3)
+
+    def test_links_out_of_the_tree(self):
+        for rel, target, out in (("l", "a", False), ("l", "a/b", False), ("d/l", "../a", False), ("l", ".", False),
+                                 ("l", "..", True), ("l", "../a", True), ("d/l", "../../a", True), ("l", "/etc", True),
+                                 ("l", "d/../../a", True), ("d/l", "x/../y", True), ("l", self.wt, True)):
+            self.assertEqual(changes.leaves_tree(rel, target), out, (rel, target))
+
+    def test_what_stays_is_not_overwritten_by_what_replaced_its_folder(self):
+        self.sh("rm -r d; echo x > d")
+        found = self.collect("d/one")
+        self.assertEqual((found.protected, found.changes), (["d/one"], {"d/two": None}))
+        self.assertEqual(found.dropped, [("d", "in the way of a file that stays")])
+
+    @unittest.skipIf(sys.platform == "darwin", "fhc-local is for Linux, and the path limits differ")
+    def test_a_very_deep_folder_is_reported_and_removed(self):
+        self.sh("n=$(printf 'n%.0s' {1..200}); for i in {1..40}; do mkdir $n; cd $n; done; echo x > f")
+        found = self.collect()
+        self.assertEqual((found.changes, len(found.dropped)), ({}, 1))
+        changes.remove_tree(self.copy)
+        self.assertFalse(os.path.exists(self.copy))
+
+    def test_git_names(self):
+        for name in (".git", ".GIT", "git~1", ".git ", ".git.", ".git::$INDEX_ALLOCATION", ".git\\x"):
+            self.assertTrue(changes.is_git_name(name), name)
+        for name in (".github", ".gitlab-ci.yml", "git", "x.git", "git~10"):
+            self.assertFalse(changes.is_git_name(name), name)
 
 
 class FileToolTests(unittest.TestCase):
@@ -719,11 +1278,25 @@ class FileToolTests(unittest.TestCase):
         self.assertNotIn("SECRET\n", self.tools.call("grep", {"pattern": "SECRET"}))
         self.assertEqual(read(os.path.join(self.tmp, "secret.txt")), "SECRET\n")
 
+    def test_a_failed_write_leaves_the_file_alone(self):
+        for name, args in (("write_file", {"path": "a.txt", "content": "x\udc80"}),
+                           ("edit_file", {"path": "a.txt", "old_string": "hello", "new_string": "x\udc80"})):
+            self.assertRegex(self.tools.call(name, args), "^error")
+            self.assertEqual(read(os.path.join(self.root, "a.txt")), "hello\n")
+
+    def test_absolute_paths_mean_the_shown_folder(self):
+        tools = Tools(self.root, lambda c, t: (0, ""), time.time() + 60, "/shown/tree")
+        self.assertIn("hello", tools.call("read_file", {"path": "/shown/tree/a.txt"}))
+        self.assertIn("a.txt:1:hello", tools.call("grep", {"pattern": "hel", "path": "/shown/tree"}))
+        for path in ("/shown/tree/../../etc/passwd", "/shown/treetop", "/etc/passwd"):
+            self.assertIn("refused", tools.call("read_file", {"path": path}), path)
+
     def test_the_tools_work_and_errors_are_text(self):
         self.assertIn("hello", self.tools.call("read_file", {"path": "a.txt"}))
         self.assertIn("a.txt:1:hello", self.tools.call("grep", {"pattern": "hel"}))
         self.assertIn("edited", self.tools.call("edit_file", {"path": "a.txt", "old_string": "hello", "new_string": "hi"}))
         for name, args in (("nope", {}), ("read_file", {"bogus": 1}), ("read_file", []),
+                           ("grep", {"pattern": "("}), ("grep", {"pattern": 3}), ("grep", {"pattern": "x", "path": "no"}),
                            ("run_command", {"cmd": "x", "timeout_s": "soon"})):
             self.assertRegex(self.tools.call(name, args), "^error")
 

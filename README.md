@@ -46,8 +46,8 @@ and a weekly audit. `FHC_NO_CLAUDE_HOOKS=1 fhc-update --links` skips this step.
 
 | Hook (event) | What it does in a directory in scope |
 |---|---|
-| `fhc-delegate-guard.sh` (PreToolUse, Bash) | refuses a test run (pytest, npm test, vitest, ...) and says to hand it to fhc; `FHC_ARM=stock CMD` runs it anyway |
-| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`). Only a command that launches fhc (`fhc ... -p`, `fhc-sub` or `fhc-local`) restarts the count; a quoted mention, `fhc --help` or loading the skill does not |
+| `fhc-delegate-guard.sh` (PreToolUse, Bash) | refuses a test run (pytest, npm test, vitest, ...) and says to hand it to fhc; `FHC_ARM=stock CMD` runs it anyway. It does not look at quoting, so `fhc-local --check 'cd a && pytest'` needs that prefix too |
+| `fhc-nudge-counter.sh` (PostToolUse) | counts hands-on calls (Bash, Read, Grep, Glob); a reminder, never a block, every 9 calls without an fhc run (`FHC_NUDGE_THRESHOLD`). Only a command that launches fhc (`fhc ... -p` or `fhc-sub`), or an `fhc-local` run whose output says that a local model worked on the task, restarts the count; a quoted mention, `fhc --help`, loading the skill, or `fhc-local` when it is off or busy does not |
 | `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one, or made 8 or more (`FHC_NUDGE_WHY_MIN`) with no fhc launch seen and its last `Ran on:` line says stock with a `why:` in which it recognises none of the known reasons (list at the top of the script; "browser" needs a browser tool call in the turn). The last rule is off when the mode is `stock` |
 | `fhc-delegate-reminder.sh` (SessionStart) | one line of context: delegable work goes through the skill |
 
@@ -403,15 +403,35 @@ fhc-local --status                                  # on or off, why, and the ti
 fhc-local --check 'python3 -m unittest tests.test_x' --protect tests/test_x.py < task.md
 ```
 
-The models ("tiers") are tried in the configured order, each up to `tries` times, until the check passes and at least
-one file changed. Every try starts from the same files; a later one is told how the check failed. When none passes,
-the worktree is put back and the exit status says so; fhc-local never calls Claude itself. On success the change is
-left staged and HEAD does not move. It needs Linux with [bubblewrap](https://github.com/containers/bubblewrap), and a
-clean **linked** git worktree (`git worktree add`), never a main checkout. A check that already passes is refused.
+The models ("tiers") are tried in the configured order, each up to `tries` times, until the check passes. fhc-local
+never calls Claude itself. It needs Linux with [bubblewrap](https://github.com/containers/bubblewrap), and a clean
+**linked** git worktree (`git worktree add`), never a main checkout. A check that already passes is refused.
 
-The model's commands and the check run in a sandbox: no network, a cleared environment, the worktree writable,
-`/usr` and `/etc` and the configured `ro_binds` read-only, and nothing else of your home folder or of the main
-repository's git data.
+**The model never touches your worktree.** Each try gets a private copy of the tracked files, as they are in your
+checkout. Afterwards its changes are collected by comparing that copy with the originals, and the check runs in a
+fresh copy that has exactly those changes, so what is checked is what you get. Only after a pass, and only if your
+worktree is still clean and at the same commit, are the changes written to it: all of them, or on an error or a
+signal none. They are left **unstaged** (new files untracked) and HEAD does not move. In every other case your
+worktree was only read.
+
+Not taken over, and listed in the output: changes to `--protect` paths (relative to the worktree), to
+`.gitattributes`, `.gitmodules` and `.gitignore` files, `.git` entries, symlinks that lead out of the tree, anything
+that is not a file or symlink, files over 10 MB, and new files that your ignore rules ignore (as a number). Empty
+folders and modes other than the executable bit are not taken over either. A try that changes more than 2000 files or
+50 MB fails.
+
+The model's commands and the check run in a sandbox: no network, a cleared environment, the copy writable at your
+worktree's path, `/usr` and `/etc` and the configured `ro_binds` read-only, and nothing else of your home folder, your
+real worktree or the main repository's git data. **Ignored and untracked files are not in the copy**: an environment
+the check needs (a virtualenv, `node_modules`) has to lie outside the worktree and be named in `ro_binds`.
+
+| Exit status | |
+|---|---|
+| 0 | fixed: the change is in the worktree |
+| 1 | not fixed, no tier available, or the worktree was changed during the run (the diff is saved); nothing was written |
+| 2 | usage or setup error |
+| 3 | off, or another run is going on |
+| 4 | the run did not finish: an internal error or a signal. Nothing was written, or it was put back; if that failed, the output says so |
 
 `~/.config/fhc-delegate/local.json` (or `$FHC_LOCAL_CONFIG`); `FHC_LOCAL=1` or `0` overrides `enabled` for one run:
 
@@ -439,19 +459,23 @@ repository's git data.
 | `temperature`, `top_p`, `top_k` | not sent | |
 | `start`, `stop`, `start_timeout` | none, none, 300 | shell commands, run on this machine outside the sandbox |
 
-A tier is skipped when its server is busy (`/slots`), answers `/health` with something other than 200, or is down and
-cannot be started. `start` runs only when nothing answers at all, and `stop` only for a server this run started,
-including when the run is interrupted. A `start` that exits nonzero is taken to have started nothing, so `stop` is not
-run for it. If a server disappears during a try, the whole run stops and no other tier is started. One run at a time
-per machine (`~/.cache/fhc/local.lock`, or `$FHC_LOCAL_LOCK`). `repos` entries apply to every worktree of the
-repository at `path`. Results, diffs, check output and transcripts go to `~/.cache/fhc/local-runs/` (or `--out`).
+A tier is skipped when its server is busy (`/slots`), answers `/health` with something other than 200 or not at all,
+or is down and cannot be started. Only a refused connection counts as down. `start` and `stop` run from `/`. `stop`
+runs only for a server this run started, including when the run is interrupted, and it is reported when the server is
+not down afterwards. A `start` that exits nonzero is taken to have started nothing, so `stop` is not run for it; if
+something answers at the URL all the same, that is reported. If a server disappears during a try, the whole run stops
+and no other tier is started. One run at a time per machine (`~/.cache/fhc/local.lock`, or `$FHC_LOCAL_LOCK`). `repos`
+entries apply to every worktree of the repository at `path`. Results, diffs, check output and transcripts go to
+`~/.cache/fhc/local-runs/` (or `--out`); `diff.patch` applies to HEAD with `git apply`, except to files that a git
+filter (e.g. LFS) changes on checkout.
 
-A `--protect` path is relative to the worktree.
-
-Limits: Git-ignored files are left alone, so one that a try creates or changes stays (new ones are listed in the
-result) and can affect the check. `--protect` puts the named files back before the check, but the check still runs the
-model's code, which can do what any code in that process can: read the diff. Worktrees with submodules or nested
-repositories are refused. SIGKILL cannot be caught: the worktree and a started server are then left as they are.
+Limits: the check runs the model's code, which can do what any code in that process can, so read the diff. Read it
+before you run the code or `git add` it: a git filter that runs a script of the repository would run the model's
+version of that script, outside any sandbox. A command
+can write files of up to 1 GiB each; the number of files, the disk space they take together, memory and processes are
+not limited. Worktrees with submodules, nested repositories, or files marked `skip-worktree` (sparse checkouts) or
+`assume-unchanged` are refused. SIGKILL cannot be caught: a server this run started then keeps running, private copies
+stay in `~/.cache/fhc/local-work/`, and if it hits while the change is being written, part of it is in the worktree.
 
 ## How it works
 

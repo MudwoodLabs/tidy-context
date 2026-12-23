@@ -2,16 +2,24 @@
        fhc-local --status
 
 Local models first, for small fixes. A local OpenAI-compatible server (llama-server) works on the task on stdin in a
-tool loop in DIR (default: here), a clean linked git worktree. The configured tiers are tried in order, each up to
-its number of tries, until CMD exits 0 and at least one file changed. A --protect PATH is relative to the worktree. CMD must fail before anything is done. The
-model's commands and CMD run in a bubblewrap sandbox without network. It never calls Claude: when the local tries
-fail, the worktree is put back and the caller sends the task to Claude.
+tool loop, on a private copy of the tracked files of DIR (default: here), a clean linked git worktree. The configured
+tiers are tried in order, each up to its number of tries, until CMD exits 0 on a fresh copy with the try's changes.
+Only then are the changes written to DIR, unstaged. Until then DIR is only read.
+
+CMD must fail on the unchanged files. The model's commands and CMD run in a bubblewrap sandbox without network, which
+shows the copy at DIR's path; ignored and untracked files are not in it. A --protect PATH is relative to DIR: changes
+to it are dropped. It never calls Claude: when the local tries fail, the caller sends the task to Claude.
 
 OFF by default. Config: $FHC_LOCAL_CONFIG, else ~/.config/fhc-delegate/local.json ("enabled": true and "tiers").
 FHC_LOCAL=1 or 0 overrides "enabled" for one run.
 
-Exit status: 0 fixed (the change is left staged, HEAD unmoved); 1 tried and not fixed, or no tier available (worktree
-as before); 2 usage or setup error; 3 off, or another run is going on."""
+Exit status:
+  0  fixed: the change is in DIR, unstaged, HEAD unmoved
+  1  not fixed, or no tier available, or DIR was changed during the run; nothing was written to DIR
+  2  usage or setup error
+  3  off, or another run is going on
+  4  the run did not finish: an internal error or a signal. Nothing was written to DIR, or it was put back; if that
+     failed, the output says so"""
 import argparse
 import json
 import os
@@ -19,9 +27,10 @@ import sys
 import time
 
 from . import config, ladder, sandbox as sandbox_mod
+from .changes import RollbackFailed, WorktreeChanged
 from .worktree import Refuse
 
-MAX_TASK_CHARS = 200_000
+MAX_TASK_BYTES = 200_000
 
 
 def parser():
@@ -44,20 +53,33 @@ def summary(r):
     lines += [f"  {t['tier']} try {t['try']}: {t['reason'] or 'stopped'}" +
               (f" (hit: {', '.join(t['caps_hit'])})" if t["caps_hit"] else "") for t in r.get("tries", [])]
     lines += [f"  skipped {s['tier']}: {s['reason'].splitlines()[0]}" for s in r.get("skipped", [])]
-    for key, label in (("protected_touched", "protected files touched (put back)"),
-                       ("nested_git_removed", "nested .git removed"),
-                       ("ignored_new", "new ignored files left in the worktree"), ("stop_problems", "stop")):
+    for key, label in (("protected_touched", "changes to protected files dropped"), ("dropped", "also dropped"),
+                       ("stop_problems", "server")):
         if r.get(key):
-            lines.append(f"  {label}: {', '.join(r[key][:10])}")
+            found = [x if isinstance(x, str) else f"{x[0]} ({x[1]})" for x in r[key]]
+            lines.append(f"  {label}: {', '.join(found[:10])}{', ...' if len(found) > 10 else ''}")
+    if r.get("ignored_dropped"):
+        lines.append(f"  new files dropped because the repository ignores them: {r['ignored_dropped']}")
     if r["outcome"] == "fixed":
-        lines.append(f"  the change is staged; diff: {r['diff']}")
-    elif r.get("restored"):
-        lines.append("  the worktree is as it was before")
+        lines.append("  the change is in the worktree, not staged")
+    else:
+        lines.append(f"  the worktree: {r['worktree']}")
+    if r.get("diff"):
+        lines.append(f"  {'diff' if r['outcome'] == 'fixed' else 'diff of the last try'}: {r['diff']}")
     if r["outcome"] != "fixed" and r.get("last_check_log"):
         lines.append(f"  last check output: {r['last_check_log']}")
     if r.get("out"):
         lines.append(f"  result: {os.path.join(r['out'], 'result.json')}")
     return "\n".join(lines)
+
+
+def show(text):
+    """Print without failing: the exit status has to say what happened, whatever the terminal or the pipe does."""
+    try:
+        sys.stdout.reconfigure(errors="backslashreplace")
+        print(text, flush=True)
+    except (OSError, AttributeError):
+        sys.stdout = open(os.devnull, "w")
 
 
 def main(argv, sandbox=None):
@@ -100,33 +122,44 @@ def main(argv, sandbox=None):
         return 2
 
     result = {"outcome": "error", "reason": None, "tier": None, "try": None, "seconds": 0, "tries": [], "skipped": [],
-              "protected_touched": [], "nested_git_removed": [], "ignored_new": [], "stop_problems": [],
-              "diff": None, "restored": False, "out": out}
+              "protected_touched": [], "dropped": [], "ignored_dropped": 0, "stop_problems": [], "diff": None,
+              "worktree": "not written", "out": out}
     signals = ladder.Signals()
     start = time.time()
     lock_path = env.get("FHC_LOCAL_LOCK") or os.path.join(home, ".cache", "fhc", "local.lock")
     run = ladder.Run(cfg, sandbox or sandbox_mod.BwrapSandbox(), signals, home, lock_path, result, out)
     try:
         try:
-            task = "" if sys.stdin.isatty() else sys.stdin.buffer.read(MAX_TASK_CHARS).decode("utf-8", "replace")
-            run.run(task, args.check, directory, args.protect)
+            data = b"" if sys.stdin.isatty() else sys.stdin.buffer.read(MAX_TASK_BYTES + 1)
+            if len(data) > MAX_TASK_BYTES:
+                raise Refuse(f"the task on stdin is longer than {MAX_TASK_BYTES} bytes")
+            run.run(data.decode("utf-8", "replace"), args.check, directory, args.protect)
         finally:
             signals.shield()
     except ladder.Busy as e:
         result.update(outcome="busy", reason=str(e))
     except ladder.ServerLost as e:
         result.update(outcome="server_lost", reason=f"server lost: {e}")
+    except WorktreeChanged as e:
+        result.update(outcome="worktree_changed", reason=f"the check passed, but the worktree was changed during the "
+                      f"run, so the fix was not written to it ({e})")
+    except RollbackFailed as e:
+        result.update(outcome="error", worktree=f"PARTLY WRITTEN, compare it with HEAD: {e}",
+                      reason="writing the fix failed, and so did undoing it")
     except ladder.Interrupted as e:
         result.update(outcome="interrupted", reason=f"signal {e.args[0]}")
     except Refuse as e:
-        # A refusal after a try began is not a usage error: say so, and do not claim the worktree was put back.
         result.update(outcome="error" if result["tries"] else "refused", reason=str(e))
-        if result["tries"]:
-            result["restored"] = False
     except Exception as e:
-        result.update(outcome="error", reason=f"internal error: {type(e).__name__}: {e}")
+        if result["outcome"] == "fixed":         # the fix is in the worktree; only tidying up failed
+            result["reason"] = f"then: {type(e).__name__}: {e}"
+        else:
+            result.update(outcome="error", reason=f"internal error: {type(e).__name__}: {e}")
     result["seconds"] = round(time.time() - start, 1)
-    with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=1)
-    print(json.dumps(result, indent=1) if args.json else summary(result))
+    try:
+        with open(os.path.join(out, "result.json"), "w", encoding="utf-8") as f:
+            json.dump(result, f, indent=1)
+    except OSError as e:
+        print(f"LOCAL: cannot write result.json: {e}", file=sys.stderr)
+    show(json.dumps(result, indent=1) if args.json else summary(result))
     return ladder.EXIT[result["outcome"]]

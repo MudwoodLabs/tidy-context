@@ -1,15 +1,19 @@
 """The model's tools. File tools are confined to the worktree (symlinks resolved); commands go to the sandbox.
 Errors are returned as text, never raised."""
-import fnmatch
+import json
 import os
-import re
+import subprocess
+import sys
 import time
 
 from .sandbox import cap_output
 
 MAX_READ_LINES, MAX_READ_CHARS, MAX_GREP, MAX_LINE, MAX_LIST = 400, 30000, 60, 300, 300
 MAX_FILE_BYTES = MAX_WRITE_CHARS = 1_000_000
-MAX_TIMEOUT_S, DEFAULT_TIMEOUT_S = 900, 300
+MAX_TIMEOUT_S, DEFAULT_TIMEOUT_S, GREP_TIMEOUT_S = 900, 300, 60
+
+
+GREP = os.path.join(os.path.dirname(os.path.realpath(__file__)), "grep.py")
 
 
 class Refused(Exception):
@@ -17,15 +21,19 @@ class Refused(Exception):
 
 
 class Tools:
-    def __init__(self, root, run_command, deadline):
-        """run_command(cmd, timeout) -> (exit code or None, output)."""
+    def __init__(self, root, run_command, deadline, shown=None):
+        """run_command(cmd, timeout) -> (exit code or None, output). `shown` is where commands see the root, so an
+        absolute path below it means the same file here."""
         self.root, self.command, self.deadline = os.path.realpath(root), run_command, deadline
+        self.shown = shown or self.root
 
     def _resolve(self, path):
         if not isinstance(path, str) or path == "":
             path = "."
         if "\x00" in path:
             raise Refused("refused: invalid path")
+        if path == self.shown or path.startswith(self.shown + os.sep):
+            path = os.path.relpath(path, self.shown)
         full = os.path.realpath(os.path.join(self.root, path))
         if full != self.root and not full.startswith(self.root + os.sep):
             raise Refused(f"refused: path {path!r} resolves outside the repository root")
@@ -80,38 +88,17 @@ class Tools:
 
     def grep(self, pattern, path=".", glob=None, ignore_case=False):
         full = self._resolve(path)
-        try:
-            rx = re.compile(pattern, re.I if ignore_case else 0)
-        except (re.error, TypeError) as e:
-            return f"error: bad regex: {e}"
         if not os.path.exists(full):
             return f"error: no such path: {path}"
-        files = [full] if os.path.isfile(full) else sorted(
-            os.path.join(d, n) for d, _, names in os.walk(full) for n in names)
-        out, scanned = [], 0
-        for p in files:
-            if time.time() >= self.deadline:
-                return "\n".join(out + ["[stopped: out of time]"])
-            try:
-                real = self._resolve(p)          # a symlink out of the repository is never read
-            except Refused:
-                continue
-            rel = self._rel(p)
-            if glob and not (fnmatch.fnmatch(os.path.basename(p), glob) or fnmatch.fnmatch(rel, glob)):
-                continue
-            if not os.path.isfile(real) or os.path.getsize(real) > MAX_FILE_BYTES:
-                continue
-            with open(real, "rb") as f:
-                data = f.read()
-            if b"\x00" in data[:8192]:
-                continue
-            scanned += 1
-            for i, line in enumerate(data.decode("utf-8", "replace").split("\n"), 1):
-                if rx.search(line):
-                    if len(out) >= MAX_GREP:
-                        return "\n".join(out + [f"[truncated: more than {MAX_GREP} matches; narrow the search]"])
-                    out.append(f"{rel}:{i}:{line[:MAX_LINE]}{'...' if len(line) > MAX_LINE else ''}")
-        return "\n".join(out) if out else f"no matches ({scanned} text files searched)"
+        seconds = min(GREP_TIMEOUT_S, max(self.deadline - time.time(), 0.1))
+        ask = {"root": self.root, "start": full, "pattern": pattern, "glob": glob, "ignore_case": bool(ignore_case),
+               "most": MAX_GREP, "width": MAX_LINE, "biggest": MAX_FILE_BYTES}
+        try:
+            p = subprocess.run([sys.executable, "-I", GREP], input=json.dumps(ask).encode(), capture_output=True,
+                               timeout=seconds, cwd="/")
+        except subprocess.TimeoutExpired:
+            return f"error: the search was stopped after {seconds:.0f} s; use a simpler pattern or a narrower path"
+        return p.stdout.decode("utf-8", "replace") or "error: the search failed"
 
     def list_dir(self, path="."):
         full = self._resolve(path)
@@ -127,13 +114,14 @@ class Tools:
             return "error: content must be a string"
         if len(content) > MAX_WRITE_CHARS:
             return f"error: content is {len(content)} chars; the limit is {MAX_WRITE_CHARS} per write"
+        data = content.encode("utf-8")           # before the file is opened: this can fail
         full = self._writable(path)
         if os.path.lexists(full) and not os.path.isfile(full):
             return f"error: {path} is not a regular file"
         existed = os.path.exists(full)
         os.makedirs(os.path.dirname(full), exist_ok=True)
-        with open(full, "w", encoding="utf-8", newline="") as f:
-            f.write(content)
+        with open(full, "wb") as f:
+            f.write(data)
         return f"{'overwrote' if existed else 'created'} {self._rel(full)} ({len(content)} chars)"
 
     def edit_file(self, path, old_string, new_string):
@@ -142,8 +130,10 @@ class Tools:
         full = self._writable(path)
         if not os.path.isfile(full):
             return f"error: not a file: {path}"
-        with open(full, "r", encoding="utf-8", newline="") as f:
-            text = f.read()
+        if os.path.getsize(full) > 20 * MAX_FILE_BYTES:
+            return f"error: {path} is too large to edit"
+        with open(full, "rb") as f:
+            text = f.read().decode("utf-8")
         n = text.count(old_string)
         if n == 0:
             return f"error: old_string not found in {path} (it must match exactly); no change made"
@@ -151,8 +141,9 @@ class Tools:
             return f"error: old_string occurs {n} times in {path}; include more lines; no change made"
         if old_string == new_string:
             return "error: old_string and new_string are identical; no change made"
-        with open(full, "w", encoding="utf-8", newline="") as f:
-            f.write(text.replace(old_string, new_string, 1))
+        data = text.replace(old_string, new_string, 1).encode("utf-8")
+        with open(full, "wb") as f:
+            f.write(data)
         return f"edited {self._rel(full)}: replaced 1 occurrence at line {text[:text.index(old_string)].count(chr(10)) + 1}"
 
     def run_command(self, cmd, timeout_s=None):

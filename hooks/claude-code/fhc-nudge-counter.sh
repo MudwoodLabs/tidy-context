@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # PostToolUse nudge (never blocks): in a guarded directory, count hands-on tool calls since the last handoff to
 # fhc and add a one-line reminder at the threshold. A handoff is a Bash command that launches fhc (fhc_launch in
-# fhc-scope.sh, shared with the Stop hook). Loading the fhc-delegate skill is not one: the count is there to notice
+# fhc-scope.sh, shared with the Stop hook), or one that names fhc-local and whose output says that a local model worked
+# on the task: when fhc-local is off, busy or refuses, nothing was handed over. (Claude Code runs no PostToolUse hook for
+# a command that failed, so an fhc-local run that did not fix the task is not seen here; the fhc run after it is.) Loading the fhc-delegate skill is not one: the count is there to notice
 # work that stays in the session, and a session that loads the skill and then does the work itself is that case.
 # State file: "total since last turn launched". turn = hands-on calls since the last Stop; launched = what was seen
 # since the last Stop: 1 a launch of fhc, 2 a command fhc_launch could not judge, 0 neither (2 restarts nothing, and
@@ -29,6 +31,8 @@ launch=0
 if [ "$tool" = "Bash" ]; then
   fhc_launch "$(jq -r '.tool_input.command // "" | tostring' <<<"$input" 2>/dev/null)"
   case $? in 0) launch=1;; 1) ;; *) launch=2;; esac
+  if [ "$launch" = 0 ] && jq -e '.tool_input.command // "" | tostring | contains("fhc-local")' <<<"$input" >/dev/null 2>&1 \
+     && grep -qE "$_FHC_LOCAL_RAN" <<<"$(jq -r '.tool_response // empty | .. | strings' <<<"$input" 2>/dev/null)"; then launch=1; fi
 fi
 [ "$guarded" = 1 ] || [ "$launch" != 0 ] || exit 0
 
