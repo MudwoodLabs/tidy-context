@@ -133,9 +133,13 @@ def main(argv, sandbox=None):
             return off(args, reason)
         if not args.check or not args.check.strip():
             ap.error("--check 'CMD' is required")
+    try:                  # resolved once, so that the gate is asked about the folder the run then uses
+        directory, lost = os.path.realpath(args.worktree), None
+    except OSError as e:  # a relative path, and the current folder has been deleted
+        directory, lost = None, f"cannot resolve the worktree: {server.one_line(str(e))}"
     if on:
         try:
-            refused = ask_gate(cfg, args.worktree)
+            refused = lost if cfg["gate"] and lost else ask_gate(cfg, directory)
         except ladder.Interrupted as e:
             if args.json:
                 show(json.dumps({"outcome": "interrupted", "reason": f"signal {e.args[0]}"}))
@@ -151,7 +155,9 @@ def main(argv, sandbox=None):
     if not on:
         return off(args, reason)
 
-    directory = os.path.realpath(args.worktree)
+    if lost:
+        print(f"LOCAL: refused: {lost}", file=sys.stderr)
+        return 2
     out = os.path.realpath(args.out or os.path.join(home, ".cache", "fhc", "local-runs",
                                                     f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"))
     if out == directory or out.startswith(directory + os.sep):

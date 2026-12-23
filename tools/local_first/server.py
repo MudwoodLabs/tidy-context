@@ -108,10 +108,10 @@ def shell(cmd, timeout, out, check=lambda: None, env=None):
 
 
 def gate(cmd, timeout, worktree, check=lambda: None):
-    """None when the config's gate command allows the run (exit 0), else why not, on one line. The command finds the
-    real path of `worktree` in FHC_LOCAL_WORKTREE. `check` as for shell()."""
+    """None when the config's gate command allows the run (exit 0), else why not, on one line. The command finds
+    `worktree`, a real path the caller has resolved, in FHC_LOCAL_WORKTREE. `check` as for shell()."""
     try:
-        env = dict(os.environ, FHC_LOCAL_WORKTREE=os.path.realpath(worktree))
+        env = dict(os.environ, FHC_LOCAL_WORKTREE=worktree)
         with tempfile.TemporaryFile() as out:
             rc = shell(cmd, timeout, out, check, env)
             if rc == 0:

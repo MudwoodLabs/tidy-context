@@ -177,19 +177,21 @@ class Run:
             server = Server(tier, os.path.join(self.out, f"server-{tier['name']}.log"),
                             self.signals)
             try:
-                why = server.ready()
-                if why:
-                    self.result["skipped"].append({"tier": tier["name"], "reason": why})
-                    continue
-                for attempt in range(1, tier["tries"] + 1):
-                    passed, feedback = self.one_try(tier, attempt, task, check, feedback)
-                    if passed:
-                        break
-            finally:
-                with self.signals.deferred():
-                    problem = server.stop()
-                    if problem:
-                        self.result["stop_problems"].append(problem)
+                try:
+                    why = server.ready()
+                    if why:
+                        self.result["skipped"].append({"tier": tier["name"], "reason": why})
+                        continue
+                    for attempt in range(1, tier["tries"] + 1):
+                        passed, feedback = self.one_try(tier, attempt, task, check, feedback)
+                        if passed:
+                            break
+                finally:
+                    with self.signals.deferred():
+                        self.stop(server)
+            except Interrupted:        # it may have come before deferred() took hold; a second one is ignored
+                self.stop(server)
+                raise
             if passed:
                 return passed
         self.result["outcome"] = "not_fixed" if self.result["tries"] else "unavailable"
@@ -197,6 +199,12 @@ class Run:
             self.result["reason"] = "every tier was unavailable: " + "; ".join(
                 f"{s['tier']}: {(s['reason'].splitlines() or [''])[0]}" for s in self.result["skipped"])
         return None
+
+    def stop(self, server):
+        """Stop `server` if it still has to be, and note what went wrong, once."""
+        problem = server.stop()
+        if problem and problem not in self.result["stop_problems"]:
+            self.result["stop_problems"].append(problem)
 
     def deliver(self, change_set):
         """Write the change set into the user's worktree: all of it or nothing, and only when nobody touched it."""

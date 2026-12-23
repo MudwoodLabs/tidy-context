@@ -46,7 +46,7 @@ BWRAP_PROBLEM = bwrap_problem()
 DRIVER = '''
 import os, signal, subprocess, sys
 sys.path.insert(0, %r)
-from local_first import changes, cli
+from local_first import changes, cli, ladder
 from local_first.sandbox import BwrapSandbox, run_captured
 
 class Unisolated:                      # TEST ONLY: runs commands on this machine, in the private copy
@@ -109,6 +109,13 @@ if fault == "undo-signal":
         return real_write(root, *a)
     changes.write_change = write_change
 os.replace, changes.deliver, changes.remove_tree = replace, deliver, remove_tree
+
+real_deferred = ladder.Signals.deferred
+def deferred(self):                    # "stop-window-signal": the try body has ended, the stop is not yet held
+    if fault == "stop-window-signal" and sys._getframe(1).f_code.co_name == "tiers":
+        signal_me()
+    return real_deferred(self)
+ladder.Signals.deferred = deferred
 
 # HOOK: a real SIGTERM at one exact moment of the command holding "#HOOKED". "fork": after the fork, before Popen()
 # returns. "lock:N": right after the Nth time Popen takes its wait lock, before the try that would release it.
@@ -610,6 +617,45 @@ class GateTests(Base):
                 self.assertIn("interrupted", r.stdout)
                 self.assertTrue(os.path.exists(stopped), "the stop command was cut short")
                 os.unlink(stopped)
+
+    def test_a_signal_just_as_clean_up_begins_still_stops_the_server(self):
+        stopped = os.path.join(self.tmp, "stopped")
+        self.configure(self.tier("model-a", free_url(), start="true", start_timeout=1,
+                                 stop=f"echo x >> {stopped}; exit 7"))
+        r = self.run_local(env={"FAULT": "stop-window-signal"})
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertEqual(read(stopped), "x\n")
+        self.assertEqual((r.result["outcome"], r.result["reason"]), ("interrupted", "signal 15"))
+        self.assertEqual(r.result["stop_problems"], ["model-a: stop command exit 7"])
+
+    def test_the_run_uses_the_folder_the_gate_was_asked_about(self):
+        link = os.path.join(self.tmp, "link")
+        os.symlink(self.wt, link)
+        server = self.fake(FIX, DONE)          # the gate points the link elsewhere while it runs
+        self.configure(self.tier("model-a", server), gate=f"ln -sfn {self.main} {link}")
+        r = self.run_local(worktree=link)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(os.readlink(link), self.main)
+        self.assertEqual(read(os.path.join(self.wt, "app.txt")), "fixed\n")
+
+    def test_a_deleted_current_folder_is_no_traceback(self):
+        gone = os.path.join(self.tmp, "gone")
+        tier = self.tier("model-a", free_url())
+        for top, args, code, said in (
+                ({}, ["--check", "false"], 2, "LOCAL: refused: cannot resolve the worktree"),
+                ({}, ["--status"], 0, "on: "),
+                ({"gate": f"touch {self.ran}"}, ["--check", "false"], 3, "off (cannot resolve the worktree"),
+                ({"gate": f"touch {self.ran}"}, ["--status"], 0, "off: cannot resolve the worktree")):
+            with self.subTest(args=args, gate="gate" in top):
+                self.configure(tier, **top)
+                os.mkdir(gone)
+                r = subprocess.run(["bash", "-c", 'cd "$1" && rmdir "$1" && shift && exec "$@"', "x", gone,
+                                    sys.executable, LOCAL, *args], input="task", capture_output=True, text=True,
+                                   env=self.env(), timeout=60)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertIn(said, r.stdout + r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertFalse(os.path.exists(self.ran))
 
     def test_an_interrupted_gate_is_reported_as_json(self):
         self.configure(self.tier("model-a", free_url()), gate="sleep 60 #HOOKED")
