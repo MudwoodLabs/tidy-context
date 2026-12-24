@@ -1,12 +1,15 @@
 """Tests for hooks/fhc_args.py: fhc's own flags out, claude's arguments through unchanged."""
 import os
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 HOOKS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks")
 sys.path.insert(0, HOOKS)
-from fhc_args import ArgError, parse  # noqa: E402
+from fhc_args import OPTIONAL, VALUE, VARIADIC, ArgError, parse  # noqa: E402
 
 
 def p(*argv, env=None):
@@ -41,6 +44,29 @@ class ArgsTest(unittest.TestCase):
     def test_variadic_consumes_until_dash(self):
         r = p("-p", "task", "--allowedTools", "Bash", "Read", "--model", "haiku")
         self.assertEqual(r["base"], ["-p", "--allowedTools", "Bash", "Read", "--model", "haiku"])
+
+    def test_max_turns_keeps_its_value(self):
+        r = p("-p", "task", "--max-turns", "600", "--disallowedTools", "WebSearch,WebFetch")
+        rest = ["--max-turns", "600", "--disallowedTools", "WebSearch,WebFetch"]
+        self.assertEqual(r["pass"], ["-p", "task"] + rest)
+        self.assertEqual(r["base"], ["-p"] + rest)        # "600" is not a prompt word
+
+    def test_options_hidden_from_help_keep_their_values(self):
+        rest = ["--max-thinking-tokens", "2000", "--task-budget", "50000", "--thinking", "adaptive",
+                "--channels", "server:a", "server:b", "--rc", "name"]
+        self.assertEqual(p("-p", *rest, "--verbose", "task")["base"], ["-p", *rest, "--verbose"])
+
+    def test_metadata_keeps_its_value(self):
+        rest = ["--environment", "e", "--metadata", "k=v", "--verbose"]
+        self.assertEqual(p("-p", *rest, "task")["base"], ["-p", *rest])
+
+    def test_flags_that_need_resume_leave_base(self):
+        """A handoff runs base with --session-id NEW and no --resume, where claude refuses these flags."""
+        for flag in ("--resume-session-at", "--resume-drops-turn", "--rewind-files"):
+            for spelled in ([flag, "M"], [flag + "=M"]):
+                r = p("-p", "x", "--resume", "S", *spelled, "--model", "m")
+                self.assertEqual(r["base"], ["-p", "--model", "m"], spelled)
+                self.assertEqual(r["pass"], ["-p", "x", "--resume", "S", *spelled, "--model", "m"])
 
     def test_session_flags(self):
         r = p("-c", "-p", "go on")
@@ -107,6 +133,30 @@ class ArgsTest(unittest.TestCase):
                           b"a b", b"1", b"-p"])
         bad = subprocess.run([sys.executable, os.path.join(HOOKS, "fhc_args.py"), "--done"], capture_output=True)
         self.assertEqual(bad.returncode, 2)
+
+
+@unittest.skipUnless(shutil.which("claude"), "claude is not on PATH: its --help cannot be compared with the tables")
+class HelpTest(unittest.TestCase):
+    """Every option the installed `claude --help` lists is in the table its argument form calls for. Help leaves
+    hidden options out (--max-turns is one), so passing does not show the tables are complete."""
+
+    def test_tables_agree_with_help(self):
+        with tempfile.TemporaryDirectory() as home:
+            out = subprocess.run(["claude", "--help"], capture_output=True, text=True, check=True, timeout=60,
+                                 stdin=subprocess.DEVNULL, env={"PATH": os.environ["PATH"], "HOME": home}).stdout
+        options = out.partition("\nOptions:\n")[2].partition("\nCommands:\n")[0]
+        found = re.findall(r"^  (?:-\w, )?(--[\w-]+(?:, --[\w-]+)*)(?: (<[^>\n]*>|\[[^\]\n]*\]))?", options, re.M)
+        self.assertGreater(len(found), 30, "claude --help was not read")
+        tables = {"VALUE": VALUE, "VARIADIC": VARIADIC, "OPTIONAL": OPTIONAL}
+        wrong = []
+        for names, arg in found:
+            want = [] if not arg else ["OPTIONAL"] if arg[0] == "[" else \
+                ["VARIADIC"] if arg.endswith("...>") else ["VALUE"]
+            for name in names.split(", "):
+                have = [t for t, members in tables.items() if name in members]
+                if have != want:
+                    wrong.append(f"{name} {arg}: in {have}, help says {want}")
+        self.assertEqual(wrong, [])
 
 
 if __name__ == "__main__":

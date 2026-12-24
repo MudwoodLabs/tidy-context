@@ -125,6 +125,15 @@ class LauncherTest(unittest.TestCase):
         (row,) = read(os.path.join(run, "handoffs.tsv")).splitlines()
         self.assertEqual(row.split("\t")[3], "17")
 
+    def test_handoff_keeps_flag_values(self):
+        p, calls, _ = self.fhc("-p", "task", "--max-turns", "600", "--disallowedTools", "WebSearch,WebFetch",
+                               "--output-format", "json", FAKE_HANDOFFS="1")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(calls), 2)
+        second = calls[1]["argv"]
+        i = second.index("--max-turns")
+        self.assertEqual(second[i:i + 4], ["--max-turns", "600", "--disallowedTools", "WebSearch,WebFetch"])
+
     def test_handoff_cap(self):
         p, calls, _ = self.fhc("-p", "task", FAKE_HANDOFFS="10", FHC_MAX_HANDOFFS="2")
         self.assertEqual(len(calls), 3)

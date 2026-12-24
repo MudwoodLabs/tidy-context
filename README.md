@@ -257,7 +257,8 @@ done, 1 the tool returned `isError`, 2 usage, configuration or a deny rule, 3 th
 
 In `-p` runs the prompt says: to continue in a fresh context, write a self-contained note to `$FHC_HANDOFF` and end
 the turn. If that file is non-empty when `claude` exits, fhc moves it to `handoff-N.md` and starts a new session
-(new `--session-id`, same flags without the original prompt and without `-c`/`--resume`) whose only message is the
+(new `--session-id`, same flags without the original prompt, without `-c`/`--resume` and without the flags that need
+`--resume`) whose only message is the
 note, sent on stdin. A `--done` check applies to the last session. At most `FHC_MAX_HANDOFFS` (default 5) per fhc
 run; past that the note is kept but not started. Interactive sessions get neither the paragraph nor `$FHC_HANDOFF`
 (there `/clear` does the same job, and fhc does not stop a running session from a hook).
@@ -697,8 +698,9 @@ commit once, with the same prompt and sandbox, no network, and a repository hold
 - The finish check and handoff are built for `-p`. Interactive: the check runs once after you exit, no resume, no
   handoff. Interactive sessions have been used less than headless `-p` runs.
 - A follow-up run (resume or handoff) drops the prompt words fhc finds among your arguments. It reads flags the
-  way Claude Code 2.1.340's parser does (`hooks/fhc_args.py` lists which flags take values); a flag added in a later
-  Claude Code version that takes a value would be read as a flag without one.
+  way Claude Code's parser does (`hooks/fhc_args.py` lists which flags take values, hidden ones included, as of
+  2.1.170, 2.1.241 and 2.1.354); a flag missing from those lists that takes a value is read as a flag without one, so
+  its value is dropped from the follow-up run.
 - FreeHand setup: long output uses Claude Code's own limit. Past 40,000 characters the model sees only a short preview of the
   start (about 2,000 characters in a test run) and the path of a file with all of it; FreeHand keeps 40,000
   characters, head and tail. An earlier version rewrote commands to cut the middle, but Claude Code's permission

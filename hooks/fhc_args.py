@@ -6,12 +6,14 @@ HH:MM (or --deadline=HH:MM), --max-minutes N (or --max-minutes=N). They are remo
 claude unchanged and in order. To tell a flag's value from the prompt, claude's flags are walked the way its parser
 (commander) reads them: a flag listed in VALUE takes the next argument, one in VARIADIC takes every following
 argument up to the next one that starts with "-", one in OPTIONAL takes the next argument unless it starts with "-".
-Tables from `claude --help` of Claude Code 2.1.340; an unknown flag is taken to have no value. Nothing after "--" is
-read as a flag.
+Tables from the argument parsers of Claude Code 2.1.170, 2.1.241 and 2.1.354, hidden options included
+(`claude --help` leaves many out, --max-turns for one); an unknown flag is taken to have no value. Nothing after "--"
+is read as a flag.
 
 Besides the pass-through list it gives the "base" arguments for a follow-up headless run of the same setup (a
 --done resume or a handoff): the pass-through list without prompt words and without the flags that pick a
-session (-c, -r, --session-id, --fork-session, --from-pr, --teleport); the launcher adds --resume ID or
+session (-c, -r, --session-id, --fork-session, --from-pr, --teleport) or need --resume (--resume-session-at,
+--resume-drops-turn, --rewind-files); the launcher adds --resume ID or
 --session-id NEW and sends the message on stdin.
 
 It also gives the "inherit" arguments for --delegate: the permission-related flags among the pass-through list,
@@ -60,18 +62,30 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from newest_models import newest, note  # noqa: E402
 from budget import BudgetError, env_budget, floor_usd, fmt_usd, parse_usd  # noqa: E402
 
-VALUE = {"--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file", "--autocompact",
-         "--debug-file", "--effort", "--environment", "--fallback-model", "--input-format", "--json-schema",
-         "--max-budget-usd", "--model", "-n", "--name", "--output-format", "--permission-mode",
-         "--permission-prompts", "--permission-prompt-tool", "--plugin-dir", "--plugin-url",
-         "--remote-control-session-name-prefix", "--session-id", "--setting-sources", "--settings",
-         "--system-prompt", "--system-prompt-file", "--system-prompt-snapshot", "--resume-session-at"}
-VARIADIC = {"--add-dir", "--allowedTools", "--allowed-tools", "--betas", "--disallowedTools", "--disallowed-tools",
-            "--file", "--mcp-config", "--tools"}
-OPTIONAL = {"--cloud", "-d", "--debug", "--from-pr", "--prompt-suggestions", "--remote-control", "-r", "--resume",
-            "--teleport", "-w", "--worktree"}
+VALUE = {"--advisor", "--agent", "--agent-color", "--agent-id", "--agent-name", "--agent-type", "--agents",
+         "--append-subagent-system-prompt", "--append-subagent-system-prompt-file", "--append-system-prompt",
+         "--append-system-prompt-file", "--attach-serve", "--autocompact", "--client-data-url", "--correlation-id",
+         "--debug-file", "--deep-link-cwd-b64", "--deep-link-last-fetch", "--deep-link-repo", "--effort",
+         "--environment", "--fallback-model", "--fast-mode", "--forward-home-settings", "--inherit-permission-mode",
+         "--initialize-fields", "--input-format", "--instruction-dirs", "--json-schema", "--launch-model-request",
+         "--lead-shell-folder", "--lead-verify-key", "--managed-settings", "--max-budget-usd",
+         "--max-thinking-tokens", "--max-turns", "--messaging-socket-path", "--metadata", "--model", "-n", "--name",
+         "--on-branch", "--output-format", "--parent-session-id", "--permission-mode", "--permission-prompt-tool",
+         "--permission-prompts", "--plan-mode-instructions", "--plugin-dir", "--plugin-dir-no-mcp", "--plugin-url",
+         "--pool", "--prefill", "--prefill-b64", "--proactivity", "--project-config-root", "--ref",
+         "--remote-control-session-name-prefix", "--resume-drops-turn", "--resume-session-at", "--rewind-files",
+         "--runner-declares", "--sdk-url", "--session-began-as-copy", "--session-id", "--setting-sources",
+         "--settings", "--system-prompt", "--system-prompt-file", "--system-prompt-snapshot", "--task-budget",
+         "--team-name", "--teammate-mode", "--thinking", "--thinking-display", "--tree-ready-file",
+         "--watch-artifact", "--watch-artifact-no-autoreact", "--workload"}
+VARIADIC = {"--add-dir", "--allowed-tools", "--allowedTools", "--betas", "--channels", "--checkout-stand-in",
+            "--dangerously-load-development-channels", "--disallowed-tools", "--disallowedTools", "--file",
+            "--mcp-config", "--tools"}
+OPTIONAL = {"--cloud", "-d", "--debug", "--from-pr", "--prompt-suggestions", "-r", "--rc", "--remote",
+            "--remote-control", "--resume", "--teleport", "-w", "--worktree"}
 # Flags that choose which session runs: dropped from the base args of a follow-up run.
-SESSION = {"-c", "--continue", "-r", "--resume", "--session-id", "--fork-session", "--from-pr", "--teleport"}
+SESSION = {"-c", "--continue", "-r", "--resume", "--session-id", "--fork-session", "--from-pr", "--teleport",
+           "--resume-session-at", "--resume-drops-turn", "--rewind-files"}    # these three need --resume
 RESUMING = {"-c", "--continue", "-r", "--resume", "--from-pr", "--teleport"}
 # Flags that decide what a session may do: passed verbatim to a --delegate sub-session. --setting-sources is
 # included because a settings file can hold deny rules (leaving it out could widen the sub); --restricted because it
