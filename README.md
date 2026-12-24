@@ -11,6 +11,23 @@ Claude Code is signed in with, including a Claude subscription, and keeps Claude
 Every model runs this setup by default; `FHC_STOCK_MODELS` names models that should run stock Claude Code instead (see
 [Use in any project](#use-in-any-project)).
 
+## Current focus
+
+tidy-context began as the `fhc` launcher. The focus now is **delegation**: one Claude Code session plans, checks and
+reports, and hands the coding work to a cheaper setup that can do it.
+
+1. **The main session runs stock Claude Code.** It keeps what needs a decision from you, MCP, the browser, web lookups or
+   merging, and it writes the final report.
+2. **Work that fits in one prompt, needs only a shell and can be checked by running something goes to `fhc`**, through the
+   `fhc-delegate` skill. We use Sonnet 5.6 for well-specified fixes and Opus 5.6 for reviews and work where judgement
+   decides the result. What that costs and how it compares: [Measurements](#measurements).
+3. **Optional: a small fix with a test that proves it goes to a local model first**, through
+   [`fhc-local`](#local-models-first-fhc-local-experimental-off-by-default). If the local model fails, the task goes to
+   `fhc`. This step is experimental and off by default.
+4. **The main session checks what comes back**: it reads the diff and runs the tests again itself.
+
+`fhc` also works on its own, as a launcher for interactive or headless sessions ([Use in any project](#use-in-any-project)).
+
 ## Install (once per machine)
 
 Requires `claude` (Claude Code), `python3` and `git`. macOS or Linux (Windows: WSL).
@@ -396,13 +413,15 @@ Settings (environment variables):
 
 ### Local models first: `fhc-local` (experimental, off by default)
 
-`fhc-local` gives a small fix to a local OpenAI-compatible server (llama-server) before Claude sees it. It is off
+`fhc-local` gives a small fix to a local OpenAI-compatible server (for example llama-server) before Claude sees it. It is off
 unless you turn it on, and **it is experimental**. What was
 tried (2026-12-22, one run each): six small past bug fixes from two Python projects, 6 to 37 changed lines in the original fix, each
 redone from its regression test. A 35B model (Qwen4-35B-A3B, Q5 quantization) passed the check on its first try on all
 six, in 1 to 4 minutes each including loading the model. An independent review of the six diffs would merge all of
 them, four only after small edits: a missed short input, a hidden error cause, comments that claim more than the code
-does. The step to a second model was run once. Larger fixes, other languages and the saving were not measured.
+does. On 2026-12-23 the same six fixes were run once more with a smaller quantization (Q4) of the same model on another
+server program: all six passed on the first try again, and a review of four of those diffs would merge each after small
+edits. The step to a second model was run once. Larger fixes, other languages and the saving were not measured.
 
 ```bash
 fhc-local --status                                  # on or off, why, the tier names; runs the gate, no model server
