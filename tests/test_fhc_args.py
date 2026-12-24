@@ -56,6 +56,18 @@ class ArgsTest(unittest.TestCase):
                 "--channels", "server:a", "server:b", "--rc", "name"]
         self.assertEqual(p("-p", *rest, "--verbose", "task")["base"], ["-p", *rest, "--verbose"])
 
+    def test_metadata_keeps_its_value(self):
+        rest = ["--environment", "e", "--metadata", "k=v", "--verbose"]
+        self.assertEqual(p("-p", *rest, "task")["base"], ["-p", *rest])
+
+    def test_flags_that_need_resume_leave_base(self):
+        """A handoff runs base with --session-id NEW and no --resume, where claude refuses these flags."""
+        for flag in ("--resume-session-at", "--resume-drops-turn", "--rewind-files"):
+            for spelled in ([flag, "M"], [flag + "=M"]):
+                r = p("-p", "x", "--resume", "S", *spelled, "--model", "m")
+                self.assertEqual(r["base"], ["-p", "--model", "m"], spelled)
+                self.assertEqual(r["pass"], ["-p", "x", "--resume", "S", *spelled, "--model", "m"])
+
     def test_session_flags(self):
         r = p("-c", "-p", "go on")
         self.assertTrue(r["resuming"])

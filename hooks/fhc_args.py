@@ -12,7 +12,8 @@ is read as a flag.
 
 Besides the pass-through list it gives the "base" arguments for a follow-up headless run of the same setup (a
 --done resume or a handoff): the pass-through list without prompt words and without the flags that pick a
-session (-c, -r, --session-id, --fork-session, --from-pr, --teleport); the launcher adds --resume ID or
+session (-c, -r, --session-id, --fork-session, --from-pr, --teleport) or need --resume (--resume-session-at,
+--resume-drops-turn, --rewind-files); the launcher adds --resume ID or
 --session-id NEW and sends the message on stdin.
 
 It also gives the "inherit" arguments for --delegate: the permission-related flags among the pass-through list,
@@ -68,8 +69,8 @@ VALUE = {"--advisor", "--agent", "--agent-color", "--agent-id", "--agent-name", 
          "--environment", "--fallback-model", "--fast-mode", "--forward-home-settings", "--inherit-permission-mode",
          "--initialize-fields", "--input-format", "--instruction-dirs", "--json-schema", "--launch-model-request",
          "--lead-shell-folder", "--lead-verify-key", "--managed-settings", "--max-budget-usd",
-         "--max-thinking-tokens", "--max-turns", "--messaging-socket-path", "--model", "-n", "--name", "--on-branch",
-         "--output-format", "--parent-session-id", "--permission-mode", "--permission-prompt-tool",
+         "--max-thinking-tokens", "--max-turns", "--messaging-socket-path", "--metadata", "--model", "-n", "--name",
+         "--on-branch", "--output-format", "--parent-session-id", "--permission-mode", "--permission-prompt-tool",
          "--permission-prompts", "--plan-mode-instructions", "--plugin-dir", "--plugin-dir-no-mcp", "--plugin-url",
          "--pool", "--prefill", "--prefill-b64", "--proactivity", "--project-config-root", "--ref",
          "--remote-control-session-name-prefix", "--resume-drops-turn", "--resume-session-at", "--rewind-files",
@@ -83,7 +84,8 @@ VARIADIC = {"--add-dir", "--allowed-tools", "--allowedTools", "--betas", "--chan
 OPTIONAL = {"--cloud", "-d", "--debug", "--from-pr", "--prompt-suggestions", "-r", "--rc", "--remote",
             "--remote-control", "--resume", "--teleport", "-w", "--worktree"}
 # Flags that choose which session runs: dropped from the base args of a follow-up run.
-SESSION = {"-c", "--continue", "-r", "--resume", "--session-id", "--fork-session", "--from-pr", "--teleport"}
+SESSION = {"-c", "--continue", "-r", "--resume", "--session-id", "--fork-session", "--from-pr", "--teleport",
+           "--resume-session-at", "--resume-drops-turn", "--rewind-files"}    # these three need --resume
 RESUMING = {"-c", "--continue", "-r", "--resume", "--from-pr", "--teleport"}
 # Flags that decide what a session may do: passed verbatim to a --delegate sub-session. --setting-sources is
 # included because a settings file can hold deny rules (leaving it out could widen the sub); --restricted because it

@@ -257,7 +257,8 @@ done, 1 the tool returned `isError`, 2 usage, configuration or a deny rule, 3 th
 
 In `-p` runs the prompt says: to continue in a fresh context, write a self-contained note to `$FHC_HANDOFF` and end
 the turn. If that file is non-empty when `claude` exits, fhc moves it to `handoff-N.md` and starts a new session
-(new `--session-id`, same flags without the original prompt and without `-c`/`--resume`) whose only message is the
+(new `--session-id`, same flags without the original prompt, without `-c`/`--resume` and without the flags that need
+`--resume`) whose only message is the
 note, sent on stdin. A `--done` check applies to the last session. At most `FHC_MAX_HANDOFFS` (default 5) per fhc
 run; past that the note is kept but not started. Interactive sessions get neither the paragraph nor `$FHC_HANDOFF`
 (there `/clear` does the same job, and fhc does not stop a running session from a hook).
