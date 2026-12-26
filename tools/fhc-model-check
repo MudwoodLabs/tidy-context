@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""fhc-model-check: keep Claude Code, and so the model names opus, sonnet, haiku and fable, at the newest release.
+
+Claude Code resolves those names to the newest model the INSTALLED version knows, so an old install keeps running old
+models. This check, run daily by fhc-model-check.timer, does the following for an npm-installed Claude Code:
+
+  1. asks npm for the latest @anthropic-ai/claude-code; nothing newer: stop (after recording the models once).
+  2. installs the new version into a throwaway folder and makes one small real call per name with it, and the same
+     calls with the installed version.
+  3. leaves the install alone when a name fails, resolves to an older model, or resolves to a model with a higher
+     list price than the one it replaces. A higher price waits for `fhc-model-check --approve VERSION`.
+  4. otherwise installs it, repeats the calls through the installed `claude` command, and puts the old version back if
+     one fails. pending.json names the old version meanwhile, so a check that was killed there is undone by the next.
+  5. writes the model ids the names ran as to models.json, which hooks/newest_models.py reads.
+
+The price is worked out from the cost Claude Code reports: cost / (input + 5 output + 0.1 cache read + 1.25 or 2 cache
+write), in $ per million input tokens. It assumes those ratios, which every current model has, and it is what the new
+Claude Code version believes, so a model priced wrongly there is judged wrongly here. A name whose call fails on the
+installed version is compared with the price last recorded; with none recorded, nothing is installed. When Claude Code
+was updated some other way and a name got dearer, the check says so but does not undo it.
+
+It looks only at npm's global install, not at another `claude` earlier on PATH or the one inside an editor extension.
+
+usage: fhc-model-check [--dry-run]          --dry-run: steps 1 to 3 only, install and record nothing
+       fhc-model-check --approve VERSION    accept higher prices in exactly this version, and run the check now
+       fhc-model-check --notice             print what a person should know, or nothing (the SessionStart hook runs this)
+       fhc-model-check --status             print the last result
+
+To pause it (a benchmark that must not change version), write `YYYY-MM-DD reason` to
+~/.config/fhc-delegate/model-check-hold: no check runs before that date, except to undo a cut-short update or with --approve or --dry-run.
+
+Files, in $XDG_STATE_HOME/fhc-models (default ~/.local/state/fhc-models): status.json, models.json, pending.json, lock.
+A message for a person goes to status.json, from there into new Claude Code sessions, and to notify-send if there is one.
+Exit: 0 up to date, updated or paused; 1 not updated and a person should look; 2 usage or an unusable install.
+"""
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "hooks"))
+from newest_models import family, state_dir, version  # noqa: E402
+
+PKG = "@anthropic-ai/claude-code"
+NAMES = ("haiku", "sonnet", "opus", "fable")
+STATE = state_dir()
+HOLD = os.path.expanduser("~/.config/fhc-delegate/model-check-hold")
+PENDING = os.path.join(STATE, "pending.json")
+STALE_DAYS = 3
+
+
+class Stop(Exception):
+    """End the check with this message for a person; code is the exit status."""
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def read(name):
+    try:
+        with open(os.path.join(STATE, name), encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write(name, data):
+    os.makedirs(STATE, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=STATE)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, os.path.join(STATE, name))
+
+
+LOCK = []                                        # the open lock file; npm holds it too, so no check runs beside a leftover npm
+
+
+def npm(*args, timeout=900):
+    try:
+        p = subprocess.Popen(["npm", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             stdin=subprocess.DEVNULL, start_new_session=True,
+                             pass_fds=[f.fileno() for f in LOCK])
+    except OSError as e:
+        raise Stop(f"npm {args[0]} did not run: {e}")
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except BaseException as e:                   # a timeout, Ctrl-C or SIGTERM: stop npm and its install scripts, which
+        os.killpg(p.pid, signal.SIGKILL)         # must not write after this check has moved on
+        p.communicate()
+        if isinstance(e, subprocess.TimeoutExpired):
+            raise Stop(f"npm {args[0]} took more than {timeout} s")
+        raise
+    if p.returncode:
+        raise Stop(f"npm {args[0]} failed: {(err or out).strip()[-300:]}")
+    return out.strip()
+
+
+def numbers(v):
+    if not re.fullmatch(r"\d+\.\d+\.\d+", v):
+        raise Stop(f"unexpected Claude Code version {v!r}")
+    return tuple(int(x) for x in v.split("."))
+
+
+def installed(root):
+    """(version, binary) of the package under root, a folder holding node_modules."""
+    d = os.path.join(root, "node_modules", *PKG.split("/"))
+    try:
+        with open(os.path.join(d, "package.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        return meta["version"], os.path.join(d, meta["bin"]["claude"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise Stop(f"no usable npm install of {PKG} under {root}: {e}", 2)
+
+
+def price(u):
+    w1 = u.get("cacheCreationEphemeral1hInputTokens") or 0
+    w5 = (u.get("cacheCreationInputTokens") or 0) - w1
+    units = (u.get("inputTokens") or 0) + 5 * (u.get("outputTokens") or 0) + 2 * w1 + 1.25 * w5 \
+        + 0.1 * (u.get("cacheReadInputTokens") or 0)
+    return u["costUSD"] / units * 1e6
+
+
+def call(binary, name):
+    """One small real call: {"id", "price"} or {"error"}."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE", "FHC_"))}
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        env["CLAUDE_CONFIG_DIR"] = os.environ["CLAUDE_CONFIG_DIR"]
+    env["DISABLE_AUTOUPDATER"] = "1"
+    cmd = [binary, "-p", "Reply with the single word OK.", "--model", name, "--setting-sources", "", "--tools", "",
+           "--strict-mcp-config", "--no-session-persistence", "--system-prompt", "Answer briefly.",
+           "--output-format", "json"]
+    try:
+        with tempfile.TemporaryDirectory() as cwd:
+            p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True, timeout=180,
+                               stdin=subprocess.DEVNULL)
+        d = json.loads(p.stdout)
+        if p.returncode or d.get("is_error") or not str(d.get("result") or "").strip():
+            return {"error": f"exit {p.returncode}: {str(d.get('result'))[:200]}"}
+        used = {m: u for m, u in d["modelUsage"].items() if family(m) == name}
+        if len(used) != 1:
+            return {"error": f"ran as {', '.join(d['modelUsage']) or 'no model'}"}
+        (model, usage), = used.items()
+        cost = price(usage)
+        if not cost > 0:
+            return {"error": f"{model} reported no cost, so its price is unknown"}
+        return {"id": re.sub(r"\[.*\]$", "", model), "price": round(cost, 4)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError,
+            subprocess.TimeoutExpired) as e:
+        return {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+
+
+def probe(binary):
+    return {n: call(binary, n) for n in NAMES}
+
+
+def errors(result):
+    return {n: r["error"] for n, r in result.items() if "error" in r}
+
+
+def listed(problems):
+    return "; ".join(f"{n}: {e}" for n, e in problems.items())
+
+
+def works(prefix, ver):
+    """True if the `claude` command of this npm prefix starts and says it is version ver."""
+    try:
+        p = subprocess.run([os.path.join(prefix, "bin", "claude"), "--version"], capture_output=True, text=True,
+                           timeout=60, stdin=subprocess.DEVNULL)
+        return p.returncode == 0 and p.stdout.split()[:1] == [ver]
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def go_back(prefix, ver, why):
+    """Make ver the installed version again, then end the check with what happened."""
+    if not works(prefix, ver):
+        try:
+            npm("install", "-g", "--no-audit", "--no-fund", f"{PKG}@{ver}")
+        except Stop as e:
+            why += f"; {e}"
+        if not works(prefix, ver):
+            raise Stop(f"{why}. Going back to Claude Code {ver} FAILED. Fix by hand: npm install -g {PKG}@{ver}")
+    os.unlink(PENDING)
+    raise Stop(f"{why}. Claude Code {ver} is in place and starts")
+
+
+def recover(prefix, approved=None):
+    """Undo an update that an earlier check began and did not finish. Returns when there is nothing to undo:
+    True if that update turned out good and stays."""
+    if not os.path.exists(PENDING):
+        return
+    try:
+        now, binary = installed(os.path.join(prefix, "lib"))
+    except Stop:
+        now = binary = None
+    p = read("pending.json")
+    before, to = p.get("from"), p.get("to")
+    reason = "it does not start"
+    if now and works(prefix, now) and (now != to or not before):
+        os.unlink(PENDING)                       # the old version, or one a person put there: leave it
+        return
+    if now and works(prefix, now):               # the new version is there whole: keep it if it passes after all
+        result = probe(binary)
+        problems, dearer = judge(baseline(result), result)
+        if len(errors(result)) == len(NAMES):
+            raise Stop(f"an update to Claude Code {to} was cut short and no test call works now, so it could not be "
+                       f"judged: {listed(errors(result))}. Nothing changed; the next daily run tries again. "
+                       f"If claude works otherwise, delete {PENDING}; if not, run: npm install -g {PKG}@{before}")
+        if not problems and (not dearer or to in (approved, p.get("approved"))):
+            record(to, result)                   # first: pending.json may hold the only record of the approval
+            os.unlink(PENDING)
+            return True
+        reason = listed(problems) or "; ".join(dearer)
+    if not before:
+        raise Stop(f"an update was cut short, its record {PENDING} is damaged and claude does not start. "
+                   f"Fix by hand: npm install -g {PKG}")
+    go_back(prefix, before, f"an earlier update to Claude Code {to} was cut short ({reason})")
+
+
+def baseline(result):
+    """What each name may cost: result with the price last recorded, which is the last one accepted, where there is
+    one; a failed name takes the recorded model too."""
+    seen = read("models.json")
+    out = dict(result)
+    for n in result:
+        try:
+            out[n] = {"id": result[n].get("id") or seen["models"][n], "price": float(seen["price_per_mtok_in"][n])}
+        except (KeyError, TypeError, ValueError):
+            pass
+    return out
+
+
+def judge(old, new):
+    """(problems, dearer): names the new version breaks, and names whose list price goes up."""
+    problems, dearer = errors(new), []
+    for n in NAMES:
+        if n in problems:
+            continue
+        a, b = old[n], new[n]
+        if version(b["id"]) < version(a["id"]):
+            problems[n] = f"would go back from {a['id']} to {b['id']}"
+        elif b["price"] > a["price"] * 1.01:
+            dearer.append(f"{n} would run {b['id']} at ${b['price']:g} per million input tokens, "
+                          f"now {a['id']} at ${a['price']:g}")
+    return problems, dearer
+
+
+def record(ver, result):
+    write("models.json", {"claude_code": ver, "checked": dt.date.today().isoformat(),
+                          "models": {n: r["id"] for n, r in result.items()},
+                          "price_per_mtok_in": {n: r["price"] for n, r in result.items()}})
+
+
+def check(dry, approved):
+    prefix = npm("prefix", "-g")
+    root = os.path.join(prefix, "lib")
+    if not dry:
+        recover(prefix, approved)
+    elif os.path.exists(PENDING):
+        raise Stop("an earlier update was cut short; run fhc-model-check without --dry-run to undo it")
+    cur, binary = installed(root)
+    latest = npm("view", PKG, "version")
+    if approved and approved != latest:
+        raise Stop(f"--approve {approved}: the latest version is {latest}; nothing changed", 2)
+    if numbers(latest) <= numbers(cur):
+        if not works(prefix, cur):
+            raise Stop(f"Claude Code {cur} is the latest, but the claude command does not start. "
+                       f"Fix by hand: npm install -g {PKG}@{cur}")
+        if read("models.json").get("claude_code") != cur and not dry:
+            now = probe(binary)
+            if errors(now):
+                raise Stop(f"Claude Code {cur} is the latest, but a test call failed: {listed(errors(now))}")
+            last = baseline({n: {"error": "not called"} for n in NAMES})
+            dearer = [] if errors(last) else judge(last, now)[1]
+            if dearer and approved != cur:
+                raise Stop(f"Claude Code {cur} was installed outside this check and a model costs more: "
+                           f"{'; '.join(dearer)}. To accept, run: fhc-model-check --approve {cur}")
+            record(cur, now)
+        return f"Claude Code {cur} is the latest"
+    with tempfile.TemporaryDirectory(prefix="fhc-model-check-") as tmp:
+        npm("install", "--prefix", tmp, "--no-audit", "--no-fund", f"{PKG}@{latest}")
+        got, candidate = installed(tmp)
+        if got != latest:
+            raise Stop(f"npm delivered Claude Code {got} instead of {latest}; nothing changed")
+        now, new = probe(binary), probe(candidate)
+    print(json.dumps({cur: now, latest: new}, indent=2))
+    old = baseline(now)
+    unsure = [n for n in errors(now) if "error" in new[n] or "error" in old[n]]
+    if unsure:
+        raise Stop(f"could not compare Claude Code {latest} with the installed {cur}: {listed({n: now[n]['error'] for n in unsure})}. "
+                   "Nothing changed; the next daily run tries again")
+    problems, dearer = judge(old, new)
+    if problems:
+        raise Stop(f"Claude Code {latest} was not installed; {cur} stays. {listed(problems)}")
+    if dearer and approved != latest:
+        raise Stop(f"Claude Code {latest} is waiting for a yes because a model costs more: {'; '.join(dearer)}. "
+                   f"To accept, run: fhc-model-check --approve {latest}")
+    if dry:
+        return f"dry run: Claude Code {latest} passed and would replace {cur}"
+    write("pending.json", {"from": cur, "to": latest, "approved": approved})
+    try:
+        npm("install", "-g", "--no-audit", "--no-fund", f"{PKG}@{latest}")
+    except Stop as e:
+        go_back(prefix, cur, f"installing Claude Code {latest} failed: {e}")
+    if not works(prefix, latest):
+        go_back(prefix, cur, f"after installing Claude Code {latest}, the claude command did not run as that version")
+    final = probe(os.path.join(prefix, "bin", "claude"))
+    if errors(final):
+        go_back(prefix, cur, f"Claude Code {latest} failed after install: {listed(errors(final))}")
+    os.unlink(PENDING)                           # first: a kill between these two must not undo a good update
+    record(latest, final)
+    moved = [f"{n} {old[n]['id']} -> {final[n]['id']}" for n in NAMES if old[n]["id"] != final[n]["id"]]
+    return f"updated Claude Code {cur} -> {latest}; " + ("; ".join(moved) or "same models")
+
+
+def paused():
+    """The hold file's line while its date is in the future, else None. An unreadable date does not pause."""
+    try:
+        with open(HOLD, encoding="utf-8") as f:
+            line = f.readline().strip()
+        return line if dt.date.today() < dt.date.fromisoformat(line.split()[0]) else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def notice():
+    pending = 0
+    try:
+        pending = os.stat(PENDING).st_mtime
+    except OSError:
+        pass
+    s = read("status.json")
+    if pending and time.time() - pending > 2 * 3600:                 # younger: that update may still be running
+        try:
+            told = s.get("alert") and dt.datetime.fromisoformat(s["time"]).timestamp() >= int(pending)
+        except (KeyError, TypeError, ValueError):
+            told = False
+        if not told:                             # else the later alert below says what to do
+            return "fhc-model-check: an update of Claude Code was cut short. Run fhc-model-check to undo it"
+    if not s:
+        if os.path.exists(os.path.join(STATE, "status.json")):
+            return "fhc-model-check: its status file is damaged"
+        timer = os.path.expanduser("~/.config/systemd/user/timers.target.wants/fhc-model-check.timer")
+        try:
+            age = (time.time() - os.lstat(timer).st_mtime) / 86400
+        except OSError:
+            return ""                            # not turned on here
+        return "fhc-model-check is turned on but has never finished a run (systemctl --user status fhc-model-check)" \
+            if age >= STALE_DAYS else ""
+    if s.get("alert"):
+        return f"fhc-model-check ({s.get('time', '?')[:10]}): {s.get('message')}"
+    try:
+        age = (dt.datetime.now() - dt.datetime.fromisoformat(s["time"])).days
+    except (KeyError, TypeError, ValueError):
+        return "fhc-model-check: its status file is damaged"
+    if age >= STALE_DAYS:
+        return f"fhc-model-check last ran {age} days ago; it should run daily (systemctl --user status fhc-model-check.timer)"
+    return ""
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Keep Claude Code and its model names at the newest release.")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--dry-run", action="store_true")
+    g.add_argument("--approve", metavar="VERSION")
+    g.add_argument("--notice", action="store_true")
+    g.add_argument("--status", action="store_true")
+    a = ap.parse_args()
+    if a.notice:
+        text = notice()
+        if text:
+            print(text)
+        return 0
+    if a.status:
+        print(json.dumps({"status": read("status.json"), "models": read("models.json")}, indent=2))
+        return 0
+    os.makedirs(STATE, exist_ok=True)
+    lock = open(os.path.join(STATE, "lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("fhc-model-check: another check is running", file=sys.stderr)
+        return 1
+    LOCK.append(lock)
+    for sig in (signal.SIGTERM, signal.SIGHUP):  # so that npm is stopped too, as on Ctrl-C
+        if signal.getsignal(sig) != signal.SIG_IGN:                  # nohup asked to ignore it
+            signal.signal(sig, lambda n, _: sys.exit(128 + n))
+    hold = paused()
+    code = 0
+    try:
+        if hold and not (a.dry_run or a.approve):
+            if os.path.exists(PENDING):          # a pause does not hold up an undo, and an undo does not end a pause
+                kept = recover(npm("prefix", "-g"))
+                last = read("status.json")
+                if kept or "waiting for a yes" not in str(last.get("message")):
+                    write("status.json", {**last, "alert": False})             # it was about the settled update
+            print(f"fhc-model-check: paused until {hold}")
+            if not notice() or not read("status.json").get("alert", True):     # an open alert or a damaged file stays
+                write("status.json", {"time": dt.datetime.now().isoformat(timespec="seconds"), "alert": False,
+                                      "message": f"paused until {hold}"})
+            return 0
+        message = check(a.dry_run, a.approve)
+    except Stop as e:
+        message, code = str(e), e.code
+        if a.approve and "cut short" in message:
+            message += f". The approval was not acted on; run fhc-model-check --approve {a.approve} again"
+    except Exception as e:                  # a crash must reach a person too, not only the journal
+        message, code = f"the check crashed: {type(e).__name__}: {e}", 1
+    print(f"fhc-model-check: {message}")
+    if not a.dry_run:
+        write("status.json", {"time": dt.datetime.now().isoformat(timespec="seconds"), "alert": code != 0,
+                              "message": message})
+        if code and shutil.which("notify-send"):  # reaches the desktop even when claude itself is what broke
+            subprocess.run(["notify-send", "-u", "critical", "fhc-model-check", message], capture_output=True, timeout=20)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

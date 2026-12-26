@@ -118,12 +118,20 @@ fhc mcp call myserver TOOL '{"a": 1}'   # call one tool; its tools are never loa
 **Only the newest model of each family runs.** An older `claude-*` id is swapped for the newest one of its family,
 with one line on stderr: `--model claude-fable-5-1` runs `claude-fable-5-2`, `--model claude-sonnet-5` runs
 `claude-sonnet-5-6` (a `[1m]` suffix is kept). The newest ids are listed in `hooks/newest_models.py` (from
-Anthropic's models overview, read 2026-12-21). Aliases (`fable`, `opus`, `sonnet`, `haiku`) pass through unchanged:
+Anthropic's models overview, read 2026-12-21); newer ones found by `fhc-model-check` win over that list. Aliases (`fable`, `opus`, `sonnet`, `haiku`) pass through unchanged:
 on the Anthropic API Claude Code resolves them to the newest model it knows. That needs a recent Claude Code: 2.1.310
 runs `opus` as Opus 5.5 and caps `claude-opus-5-6` at a 200k context (add `[1m]` for the full window); 2.1.354 is the
 first version that knows Opus 5.6 and Sonnet 5.6. Bedrock ids (`anthropic.claude-…`) are
 not rewritten, and only an explicit `--model` is swapped, not `--fallback-model`, a model from settings,
 `ANTHROPIC_MODEL` or `/model`. `fhc-sub --model` swaps the same way.
+
+**`fhc-model-check` keeps those names current** (npm installs of Claude Code). It installs the latest Claude Code in a
+throwaway folder, makes one small real call per name (`haiku`, `sonnet`, `opus`, `fable`), and only then updates the real
+install, putting the old version back if a call fails afterwards. An update that would make a name run a model with a
+higher list price waits for `fhc-model-check --approve VERSION`. New Claude Code sessions are told about a held or
+failed update, or a check that has not run for 3 days. Try it with `fhc-model-check --dry-run`; turn on the daily run
+(Linux) with `systemctl --user daemon-reload && systemctl --user enable --now fhc-model-check.timer`. To pause it, write
+`YYYY-MM-DD reason` to `~/.config/fhc-delegate/model-check-hold`.
 
 **Every model runs the FreeHand setup by default, Sonnet included.** To run some models as stock Claude Code instead,
 list them in `FHC_STOCK_MODELS` (default: none). `FHC_STOCK_MODELS=sonnet`, the default until 2026-12-22, covers
@@ -531,6 +539,7 @@ stay in `~/.cache/fhc/local-work/`, and if it hits while the change is being wri
 |---|---|---|
 | launcher | `fhc` | builds the prompt and settings, runs `claude --system-prompt … --tools Bash --settings …` (stock models: `claude --append-system-prompt … --settings …`), then the finish check and handoff loop |
 | newest models | `hooks/newest_models.py` | the newest model id of each family; an older `--model` id is swapped for it (fhc and fhc-sub) |
+| model check | `tools/fhc-model-check` | daily: updates Claude Code after a real call per model name, and records what each name ran as |
 | stock models | `hooks/stock_models.py` | decides from the model Claude Code would run (`--model`, else `ANTHROPIC_MODEL` or settings) whether this run uses stock Claude Code (`FHC_STOCK_MODELS`) |
 | arguments | `hooks/fhc_args.py` | takes fhc's flags and your `--settings` out; finds the prompt words and session flags to drop for a follow-up run |
 | settings | `hooks/fhc_settings.py` | merges your `--settings` with fhc's into one file; with `--delegate` the Bash check and the delegate file |

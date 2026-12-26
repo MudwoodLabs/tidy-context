@@ -1,0 +1,8 @@
+[Unit]
+Description=fhc-model-check: update Claude Code when the new version passes a real call per model name
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/fhc-model-check
+TimeoutStartSec=7200
+Nice=10

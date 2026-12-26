@@ -1,0 +1,9 @@
+[Unit]
+Description=Run fhc-model-check daily (04:30 local)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
