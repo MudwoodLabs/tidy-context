@@ -27,7 +27,7 @@ usage: fhc-model-check [--dry-run]          --dry-run: steps 1 to 3 only, instal
        fhc-model-check --status             print the last result
 
 To pause it (a benchmark that must not change version), write `YYYY-MM-DD reason` to
-~/.config/fhc-delegate/model-check-hold: no check runs before that date, except with --approve or --dry-run.
+~/.config/fhc-delegate/model-check-hold: no check runs before that date, except to undo a cut-short update or with --approve or --dry-run.
 
 Files, in $XDG_STATE_HOME/fhc-models (default ~/.local/state/fhc-models): status.json, models.json, pending.json, lock.
 A message for a person goes to status.json, from there into new Claude Code sessions, and to notify-send if there is one.
@@ -53,6 +53,7 @@ PKG = "@anthropic-ai/claude-code"
 NAMES = ("haiku", "sonnet", "opus", "fable")
 STATE = state_dir()
 HOLD = os.path.expanduser("~/.config/fhc-delegate/model-check-hold")
+PENDING = os.path.join(STATE, "pending.json")
 STALE_DAYS = 3
 
 
@@ -89,10 +90,12 @@ def npm(*args, timeout=900):
         raise Stop(f"npm {args[0]} did not run: {e}")
     try:
         out, err = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)         # its install scripts too: they must not write during a rollback
+    except BaseException as e:                   # a timeout, Ctrl-C or SIGTERM: stop npm and its install scripts, which
+        os.killpg(p.pid, signal.SIGKILL)         # must not write after this check has moved on
         p.communicate()
-        raise Stop(f"npm {args[0]} took more than {timeout} s")
+        if isinstance(e, subprocess.TimeoutExpired):
+            raise Stop(f"npm {args[0]} took more than {timeout} s")
+        raise
     if p.returncode:
         raise Stop(f"npm {args[0]} failed: {(err or out).strip()[-300:]}")
     return out.strip()
@@ -183,17 +186,37 @@ def go_back(prefix, ver, why):
             why += f"; {e}"
         if not works(prefix, ver):
             raise Stop(f"{why}. Going back to Claude Code {ver} FAILED. Fix by hand: npm install -g {PKG}@{ver}")
-    os.unlink(os.path.join(STATE, "pending.json"))
-    raise Stop(f"{why}. Claude Code {ver} is in place and works")
+    os.unlink(PENDING)
+    raise Stop(f"{why}. Claude Code {ver} is in place and starts")
+
+
+def recover(prefix):
+    """Undo an update that an earlier check began and did not finish. Returns when there is nothing to undo."""
+    if not os.path.exists(PENDING):
+        return
+    try:
+        now = installed(os.path.join(prefix, "lib"))[0]
+    except Stop:
+        now = None
+    p = read("pending.json")
+    before, to = p.get("from"), p.get("to")
+    if now and works(prefix, now) and (now != to or not before):
+        os.unlink(PENDING)                       # the old version, or one a person put there: leave it
+        return
+    if not before:
+        raise Stop(f"an update was cut short, its record {PENDING} is damaged and claude does not start. "
+                   f"Fix by hand: npm install -g {PKG}")
+    go_back(prefix, before, f"an earlier update to Claude Code {to} was cut short")
 
 
 def baseline(result):
-    """result with each failed name replaced by what models.json last recorded for it, if anything."""
+    """What each name may cost: result with the price last recorded, which is the last one accepted, where there is
+    one; a failed name takes the recorded model too."""
     seen = read("models.json")
     out = dict(result)
-    for n in errors(result):
+    for n in result:
         try:
-            out[n] = {"id": seen["models"][n], "price": float(seen["price_per_mtok_in"][n])}
+            out[n] = {"id": result[n].get("id") or seen["models"][n], "price": float(seen["price_per_mtok_in"][n])}
         except (KeyError, TypeError, ValueError):
             pass
     return out
@@ -223,14 +246,18 @@ def record(ver, result):
 def check(dry, approved):
     prefix = npm("prefix", "-g")
     root = os.path.join(prefix, "lib")
-    pending = read("pending.json")
-    if pending and not dry:
-        go_back(prefix, pending["from"], f"an earlier update to Claude Code {pending.get('to')} was cut short")
+    if not dry:
+        recover(prefix)
+    elif os.path.exists(PENDING):
+        raise Stop("an earlier update was cut short; run fhc-model-check without --dry-run to undo it")
     cur, binary = installed(root)
     latest = npm("view", PKG, "version")
     if approved and approved != latest:
         raise Stop(f"--approve {approved}: the latest version is {latest}; nothing changed", 2)
     if numbers(latest) <= numbers(cur):
+        if not works(prefix, cur):
+            raise Stop(f"Claude Code {cur} is the latest, but the claude command does not start. "
+                       f"Fix by hand: npm install -g {PKG}@{cur}")
         if read("models.json").get("claude_code") != cur and not dry:
             now = probe(binary)
             if errors(now):
@@ -272,8 +299,8 @@ def check(dry, approved):
     final = probe(os.path.join(prefix, "bin", "claude"))
     if errors(final):
         go_back(prefix, cur, f"Claude Code {latest} failed after install: {listed(errors(final))}")
+    os.unlink(PENDING)                           # first: a kill between these two must not undo a good update
     record(latest, final)
-    os.unlink(os.path.join(STATE, "pending.json"))
     moved = [f"{n} {old[n]['id']} -> {final[n]['id']}" for n in NAMES if old[n]["id"] != final[n]["id"]]
     return f"updated Claude Code {cur} -> {latest}; " + ("; ".join(moved) or "same models")
 
@@ -289,6 +316,11 @@ def paused():
 
 
 def notice():
+    try:
+        if time.time() - os.stat(PENDING).st_mtime > 2 * 3600:       # younger: that update may still be running
+            return "fhc-model-check: an update of Claude Code was cut short. Run fhc-model-check to undo it"
+    except OSError:
+        pass
     s = read("status.json")
     if not s:
         if os.path.exists(os.path.join(STATE, "status.json")):
@@ -334,18 +366,21 @@ def main():
     except OSError:
         print("fhc-model-check: another check is running", file=sys.stderr)
         return 1
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))          # so that npm is stopped too, as on Ctrl-C
     hold = paused()
-    if hold and not (a.dry_run or a.approve):
+    if hold and not (a.dry_run or a.approve or os.path.exists(PENDING)):
         print(f"fhc-model-check: paused until {hold}")
-        last = read("status.json")               # an alert that is still open stays
-        write("status.json", {"alert": False, "message": f"paused until {hold}", **last,
-                              "time": dt.datetime.now().isoformat(timespec="seconds")})
+        if not notice() or not read("status.json").get("alert", True):     # an open alert or a damaged file stays
+            write("status.json", {"time": dt.datetime.now().isoformat(timespec="seconds"), "alert": False,
+                                  "message": f"paused until {hold}"})
         return 0
     code = 0
     try:
         message = check(a.dry_run, a.approve)
     except Stop as e:
         message, code = str(e), e.code
+        if a.approve and "cut short" in message:
+            message += f". The approval was not acted on; run fhc-model-check --approve {a.approve} again"
     except Exception as e:                  # a crash must reach a person too, not only the journal
         message, code = f"the check crashed: {type(e).__name__}: {e}", 1
     print(f"fhc-model-check: {message}")

@@ -2,8 +2,10 @@
 import datetime as dt
 import json
 import os
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -24,8 +26,11 @@ elif a[0] == "install":
     glob = "-g" in a
     root = H + "/global/lib" if glob else a[a.index("--prefix") + 1]
     if glob and v in R.get("npm_fails", []): sys.exit("npm ERR! disk full")
+    if glob and v in R.get("slow", []):
+        import subprocess, time
+        subprocess.Popen(["sh", "-c", "sleep 2; touch $HOME/late-write"]); open(H + "/started", "w").close(); time.sleep(30)
     d = root + "/node_modules/@anthropic-ai/claude-code"; os.makedirs(d, exist_ok=True)
-    json.dump({"version": v, "bin": {"claude": "claude.py"}}, open(d + "/package.json", "w"))
+    json.dump({"version": R.get("delivers", v) if not glob else v, "bin": {"claude": "claude.py"}}, open(d + "/package.json", "w"))
     models = dict(R["versions"][v])
     if glob and v in R.get("broken_global", []): models["opus"] = None
     src = open(H + "/claude.tmpl").read().replace("@V@", v).replace("@M@", repr(models))
@@ -151,7 +156,7 @@ class ModelCheckTest(unittest.TestCase):
 
     def test_goes_back_when_the_installed_copy_fails(self):
         self.offer({}, broken_global=["2.1.10"])
-        self.assertIn("2.1.9 is in place and works", self.run_tool(code=1))
+        self.assertIn("2.1.9 is in place and starts", self.run_tool(code=1))
         self.assertEqual(self.version(), "2.1.9")
         self.assertEqual(len(self.global_installs()), 2)               # it was installed, then taken back
 
@@ -197,6 +202,88 @@ class ModelCheckTest(unittest.TestCase):
         self.run_tool()                                                    # and the run after that can update
         self.assertEqual(self.version(), "2.1.10")
 
+    def kill_mid_update(self, **more):
+        self.offer({}, killed=["2.1.10"], broken_global=["2.1.10"])
+        self.run_tool(code=-9)
+        self.offer({}, **more)
+
+    def pending(self):
+        return self.path(".local/state/fhc-models/pending.json")
+
+    def test_interrupt_stops_npm_and_its_children(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            self.offer({}, slow=["2.1.10"])
+            p = subprocess.Popen([TOOL], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(200):
+                if os.path.exists(self.path("started")):
+                    break
+                time.sleep(0.05)
+            self.assertIn("another check is running", subprocess.run([TOOL], env=self.env, capture_output=True, text=True).stderr)
+            p.send_signal(sig)
+            self.assertNotEqual(p.wait(20), 0)
+            time.sleep(2.5)
+            self.assertFalse(os.path.exists(self.path("late-write")), sig)
+            os.unlink(self.path("started"))
+
+    def test_a_version_put_there_by_hand_is_not_undone(self):
+        self.kill_mid_update()
+        self.registry("2.1.11", {"2.1.9": OLD, "2.1.11": OLD})
+        subprocess.run(["npm", "install", "-g", "x@2.1.11"], env=self.env, check=True)
+        self.run_tool()
+        self.assertEqual(self.version(), "2.1.11")
+        self.assertFalse(os.path.exists(self.pending()))
+
+    def test_pause_does_not_hold_up_the_undo(self):
+        self.kill_mid_update()
+        os.makedirs(self.path(".config/fhc-delegate"))
+        with open(self.path(".config/fhc-delegate/model-check-hold"), "w") as f:
+            f.write(f"{dt.date.today() + dt.timedelta(days=3)} benchmark\n")
+        self.assertEqual(self.run_tool("--notice"), "")                    # might still be running
+        old = dt.datetime.now().timestamp() - 3 * 3600
+        os.utime(self.pending(), (old, old))
+        self.assertIn("cut short", self.run_tool("--notice"))
+        self.assertIn("cut short", self.run_tool("--dry-run", code=1))
+        self.run_tool(code=1)
+        self.assertEqual(self.version(), "2.1.9")
+
+    def test_approve_after_a_kill_says_it_was_not_acted_on(self):
+        self.kill_mid_update()
+        self.assertIn("approval was not acted on", self.run_tool("--approve", "2.1.10", code=1))
+
+    def test_damaged_pending_file(self):
+        for text in ("", "{}"):
+            self.kill_mid_update()
+            with open(self.pending(), "w") as f:
+                f.write(text)
+            os.unlink(self.path("global/bin/claude"))
+            self.assertIn("does not start", self.run_tool(code=1))
+            subprocess.run(["npm", "install", "-g", "x@2.1.9"], env=self.env, check=True)
+            self.run_tool()                                                # a working claude clears it
+            self.assertEqual(self.version(), "2.1.10")
+            subprocess.run(["npm", "install", "-g", "x@2.1.9"], env=self.env, check=True)
+
+    def test_unapproved_price_is_not_accepted_by_the_next_release(self):
+        self.run_tool()
+        dear = {**OLD, "opus": ["claude-opus-6", 40]}
+        self.registry("2.1.10", {"2.1.10": dear})
+        subprocess.run(["npm", "install", "-g", "x@2.1.10"], env=self.env, check=True)
+        self.run_tool(code=1)
+        self.registry("2.1.11", {"2.1.10": dear, "2.1.11": dear})
+        self.assertIn("--approve 2.1.11", self.run_tool(code=1))
+        self.assertEqual(self.version(), "2.1.10")
+
+    def test_wrong_delivery_and_crash_are_reported(self):
+        self.offer({}, delivers="2.1.7")
+        self.assertIn("npm delivered Claude Code 2.1.7", self.run_tool(code=1))
+        self.offer({})
+        with open(self.path(".local/state/fhc-models/models.json"), "w") as f:
+            f.write('{"models": 5, "price_per_mtok_in": {"opus": "x"}}')
+        self.run_tool()                                                    # damaged record: measured prices are used
+        with open(self.path("global/lib/node_modules/@anthropic-ai/claude-code/package.json"), "w") as f:
+            f.write('{"version": 5, "bin": {"claude": "claude.py"}}')
+        self.assertIn("the check crashed", self.run_tool(code=1))
+        self.assertIn("the check crashed", self.run_tool("--notice"))
+
     def test_missing_claude_command_is_a_failed_install(self):
         self.offer({}, no_command=["2.1.10"])
         self.assertIn("claude command did not run", self.run_tool(code=1))
@@ -206,7 +293,7 @@ class ModelCheckTest(unittest.TestCase):
         self.offer({}, npm_fails=["2.1.10", "2.1.9"])
         out = self.run_tool(code=1)
         self.assertIn("disk full", out)
-        self.assertIn("2.1.9 is in place and works", out)
+        self.assertIn("2.1.9 is in place and starts", out)
 
     def test_dearer_model_installed_by_hand_is_reported(self):
         self.run_tool()
