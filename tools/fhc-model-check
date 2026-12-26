@@ -195,7 +195,8 @@ def go_back(prefix, ver, why):
 
 
 def recover(prefix, approved=None):
-    """Undo an update that an earlier check began and did not finish. Returns when there is nothing to undo."""
+    """Undo an update that an earlier check began and did not finish. Returns when there is nothing to undo:
+    True if that update turned out good and stays."""
     if not os.path.exists(PENDING):
         return
     try:
@@ -213,10 +214,12 @@ def recover(prefix, approved=None):
         problems, dearer = judge(baseline(result), result)
         if len(errors(result)) == len(NAMES):
             raise Stop(f"an update to Claude Code {to} was cut short and no test call works now, so it could not be "
-                       f"judged: {listed(errors(result))}. Nothing changed; the next daily run tries again")
+                       f"judged: {listed(errors(result))}. Nothing changed; the next daily run tries again. "
+                       f"If claude works otherwise, delete {PENDING}; if not, run: npm install -g {PKG}@{before}")
         if not problems and (not dearer or to in (approved, p.get("approved"))):
+            record(to, result)                   # first: pending.json may hold the only record of the approval
             os.unlink(PENDING)
-            return
+            return True
         reason = listed(problems) or "; ".join(dearer)
     if not before:
         raise Stop(f"an update was cut short, its record {PENDING} is damaged and claude does not start. "
@@ -397,7 +400,10 @@ def main():
     try:
         if hold and not (a.dry_run or a.approve):
             if os.path.exists(PENDING):          # a pause does not hold up an undo, and an undo does not end a pause
-                recover(npm("prefix", "-g"))
+                kept = recover(npm("prefix", "-g"))
+                last = read("status.json")
+                if kept or "waiting for a yes" not in str(last.get("message")):
+                    write("status.json", {**last, "alert": False})             # it was about the settled update
             print(f"fhc-model-check: paused until {hold}")
             if not notice() or not read("status.json").get("alert", True):     # an open alert or a damaged file stays
                 write("status.json", {"time": dt.datetime.now().isoformat(timespec="seconds"), "alert": False,

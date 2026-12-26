@@ -277,17 +277,33 @@ class ModelCheckTest(unittest.TestCase):
         os.makedirs(self.path(".local/state/fhc-models"))
         with open(self.pending(), "w") as f:
             f.write('{"from": "2.1.9", "to": "2.1.10"}')
-        self.assertIn("could not be judged", self.run_tool(code=1))
+        out = self.run_tool(code=1)
+        self.assertIn("could not be judged", out)
+        self.assertIn("npm install -g @anthropic-ai/claude-code@2.1.9", out)
         self.assertEqual(self.version(), "2.1.10")
         self.assertTrue(os.path.exists(self.pending()))
 
     def test_approved_update_that_was_killed_stays_approved(self):
+        self.run_tool()                                                    # records $4
         self.offer({"opus": ["claude-opus-6", 40]}, killed=["2.1.10"])
         self.run_tool(code=1)
         self.run_tool("--approve", "2.1.10", code=-9)
         self.pause()
         self.run_tool()
         self.assertEqual(self.version(), "2.1.10")
+        self.assertEqual(self.run_tool("--notice"), "")                    # the question is answered
+        os.unlink(self.path(".config/fhc-delegate/model-check-hold"))
+        self.run_tool()                                                    # and the approval is remembered
+
+    def test_settled_alert_is_cleared_during_a_pause(self):
+        self.offer({}, broken_global=["2.1.10"], npm_fails=["2.1.9"])
+        self.run_tool(code=1)
+        self.assertIn("Fix by hand", self.run_tool("--notice"))
+        self.offer({})
+        subprocess.run(["npm", "install", "-g", "x@2.1.9"], env=self.env, check=True)
+        self.pause()
+        self.run_tool()
+        self.assertEqual(self.run_tool("--notice"), "")
 
     def test_pause_after_an_interrupted_approval_keeps_the_question(self):
         self.offer({"sonnet": ["claude-sonnet-6", 3]})
