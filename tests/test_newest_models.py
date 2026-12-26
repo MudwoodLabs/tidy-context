@@ -4,6 +4,7 @@ import os
 import sys
 import unittest
 
+os.environ["XDG_STATE_HOME"] = os.devnull      # this machine's own models.json must not decide these tests
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
 sys.path.insert(0, os.path.join(ROOT, "hooks"))

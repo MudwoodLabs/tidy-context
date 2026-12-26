@@ -5,13 +5,13 @@
 #   fhc-update --links    only (re)make the links, no pull (the install step)
 #
 # Links made, each pointing into this clone, so there is one copy per machine and nothing to edit by hand:
-#   ~/.local/bin/{fhc,fhc-undo,fhc-history,fhc-update,fhc-local}  and  ~/.claude/skills/fhc-delegate
+#   ~/.local/bin/{fhc,fhc-undo,fhc-history,fhc-update,fhc-local,fhc-model-check}  and  ~/.claude/skills/fhc-delegate
 # A real folder already at ~/.claude/skills/fhc-delegate (an old hand copy) is moved to ~/.cache/fhc/old-skill-TIME,
 # not deleted. Refuses to pull over local changes or a branch other than main. Also sets core.hooksPath to githooks/
 # so tools/check-private.py runs before every commit in this clone.
 # Then hooks/claude-code/install.py links the fhc-delegate Claude Code hooks into ~/.claude/hooks, registers them in
 # ~/.claude/settings.json (only those not there yet; backup first), links ~/.local/bin/fhc-audit and copies its
-# weekly systemd --user timer (not enabled). FHC_NO_CLAUDE_HOOKS=1 skips that step.
+# weekly systemd --user timer and the daily fhc-model-check one (not enabled). FHC_NO_CLAUDE_HOOKS=1 skips that step.
 set -euo pipefail
 repo="$(python3 -c 'import os,sys; print(os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[1]))))' "$0")"
 bin="${FHC_BIN_DIR:-$HOME/.local/bin}"
@@ -34,7 +34,7 @@ fi
 
 mkdir -p "$bin" "$skills"
 ln -sfn "$repo/fhc" "$bin/fhc"
-for t in fhc-undo fhc-history fhc-update fhc-local; do ln -sfn "$repo/tools/$t" "$bin/$t"; done
+for t in fhc-undo fhc-history fhc-update fhc-local fhc-model-check; do ln -sfn "$repo/tools/$t" "$bin/$t"; done
 dest="$skills/fhc-delegate"
 if [ -d "$dest" ] && [ ! -L "$dest" ]; then
   keep="$HOME/.cache/fhc/old-skill-$(date +%Y%m%d-%H%M%S)"
@@ -52,4 +52,4 @@ if [ "${FHC_NO_CLAUDE_HOOKS:-}" = 1 ]; then
 else
   python3 "$repo/hooks/claude-code/install.py"   # fhc-delegate hooks, settings.json entries, fhc-audit (see that file)
 fi
-echo "fhc-update: links point at $repo (fhc, fhc-undo, fhc-history, fhc-update, fhc-local, skill fhc-delegate)"
+echo "fhc-update: links point at $repo (fhc, fhc-undo, fhc-history, fhc-update, fhc-local, fhc-model-check, skill fhc-delegate)"

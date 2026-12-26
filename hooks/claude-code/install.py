@@ -7,6 +7,7 @@ Run by `fhc-update --links` (skipped when FHC_NO_CLAUDE_HOOKS=1). Idempotent. Wh
                                                    moved to ~/.cache/fhc/old-hooks-TIME/, not deleted.
   ~/.local/bin/fhc-audit                           link to fhc-audit.py
   ~/.config/systemd/user/fhc-audit.{service,timer} copied (Linux only); the timer is NOT enabled (it prints how)
+  ~/.config/systemd/user/fhc-model-check.{service,timer}   copied the same way (daily; tools/fhc-model-check)
   ~/.config/fhc-delegate/{guarded-repos, guarded-paths, exempt-paths}   created from the .example files only if
                                                    absent; an existing list is never changed
   ~/.claude/settings.json                          each hook is added unless some hook command there already
@@ -124,10 +125,12 @@ def main():
             say(f"created {dest} from the example (edit it to change the hooks' scope)")
     if sys.platform.startswith("linux"):
         units = os.path.join(home, ".config", "systemd", "user")
-        changed = [copy_if_changed(os.path.join(HERE, u), os.path.join(units, u)) for u in ("fhc-audit.service", "fhc-audit.timer")]
-        if any(changed):
-            say("weekly audit timer installed, not enabled; enable it with: "
-                "systemctl --user daemon-reload && systemctl --user enable --now fhc-audit.timer")
+        for unit, what in (("fhc-audit", "weekly audit"), ("fhc-model-check", "daily model check")):
+            changed = [copy_if_changed(os.path.join(HERE, unit + ext), os.path.join(units, unit + ext))
+                       for ext in (".service", ".timer")]
+            if any(changed):
+                say(f"{what} timer installed; if it is not enabled yet, enable it with: "
+                    f"systemctl --user daemon-reload && systemctl --user enable --now {unit}.timer")
     register(os.path.join(claude, "settings.json"), hooks_dir)
     return 0
 

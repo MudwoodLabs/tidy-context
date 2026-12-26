@@ -127,6 +127,7 @@ class Install(unittest.TestCase):
         self.assertEqual(self.backups(), [])          # nothing to back up
         if sys.platform.startswith("linux"):
             self.assertTrue(os.path.isfile(os.path.join(self.home, ".config", "systemd", "user", "fhc-audit.timer")))
+            self.assertTrue(os.path.isfile(os.path.join(self.home, ".config", "systemd", "user", "fhc-model-check.timer")))
             self.assertIn("not enabled", out)
         again = self.install()                          # idempotent: nothing done, no backup
         self.assertEqual(again.strip(), "")
