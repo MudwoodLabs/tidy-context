@@ -241,6 +241,8 @@ class ModelCheckTest(unittest.TestCase):
         self.assertEqual(self.run_tool("--notice"), "")                    # might still be running
         old = dt.datetime.now().timestamp() - 3 * 3600
         os.utime(self.pending(), (old, old))
+        with open(self.path(".local/state/fhc-models/status.json"), "w") as f:
+            json.dump({"time": "2026-01-01T00:00:00", "alert": True, "message": "an older alert"}, f)
         self.assertIn("cut short", self.run_tool("--notice"))
         self.assertIn("cut short", self.run_tool("--dry-run", code=1))
         self.run_tool(code=1)
@@ -267,6 +269,47 @@ class ModelCheckTest(unittest.TestCase):
         self.run_tool()
         self.assertEqual(self.version(), "2.1.10")
         self.kill_mid_update_to_dearer()
+
+    def test_outage_does_not_undo_an_interrupted_update(self):
+        dead = {n: None for n in OLD}
+        self.registry("2.1.10", {"2.1.10": dead})
+        subprocess.run(["npm", "install", "-g", "x@2.1.10"], env=self.env, check=True)
+        os.makedirs(self.path(".local/state/fhc-models"))
+        with open(self.pending(), "w") as f:
+            f.write('{"from": "2.1.9", "to": "2.1.10"}')
+        self.assertIn("could not be judged", self.run_tool(code=1))
+        self.assertEqual(self.version(), "2.1.10")
+        self.assertTrue(os.path.exists(self.pending()))
+
+    def test_approved_update_that_was_killed_stays_approved(self):
+        self.offer({"opus": ["claude-opus-6", 40]}, killed=["2.1.10"])
+        self.run_tool(code=1)
+        self.run_tool("--approve", "2.1.10", code=-9)
+        self.pause()
+        self.run_tool()
+        self.assertEqual(self.version(), "2.1.10")
+
+    def test_pause_after_an_interrupted_approval_keeps_the_question(self):
+        self.offer({"sonnet": ["claude-sonnet-6", 3]})
+        self.run_tool(code=1)
+        with open(self.pending(), "w") as f:
+            f.write('{"from": "2.1.9", "to": "2.1.10"}')
+        self.pause()
+        self.run_tool()
+        self.assertIn("--approve 2.1.10", self.run_tool("--notice"))
+
+    def test_nohup_is_respected(self):
+        self.offer({}, slow=["2.1.10"])
+        p = subprocess.Popen(["nohup", TOOL], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(200):
+            if os.path.exists(self.path("started")):
+                break
+            time.sleep(0.05)
+        p.send_signal(signal.SIGHUP)
+        time.sleep(1)
+        self.assertIsNone(p.poll())
+        p.terminate()
+        p.wait(20)
 
     def kill_mid_update_to_dearer(self):
         with open(self.path(".local/state/fhc-models/models.json"), "w") as f:

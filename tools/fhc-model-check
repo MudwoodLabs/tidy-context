@@ -194,7 +194,7 @@ def go_back(prefix, ver, why):
     raise Stop(f"{why}. Claude Code {ver} is in place and starts")
 
 
-def recover(prefix):
+def recover(prefix, approved=None):
     """Undo an update that an earlier check began and did not finish. Returns when there is nothing to undo."""
     if not os.path.exists(PENDING):
         return
@@ -204,18 +204,24 @@ def recover(prefix):
         now = binary = None
     p = read("pending.json")
     before, to = p.get("from"), p.get("to")
+    reason = "it does not start"
     if now and works(prefix, now) and (now != to or not before):
         os.unlink(PENDING)                       # the old version, or one a person put there: leave it
         return
     if now and works(prefix, now):               # the new version is there whole: keep it if it passes after all
         result = probe(binary)
-        if not errors(result) and judge(baseline(result), result) == ({}, []):
+        problems, dearer = judge(baseline(result), result)
+        if len(errors(result)) == len(NAMES):
+            raise Stop(f"an update to Claude Code {to} was cut short and no test call works now, so it could not be "
+                       f"judged: {listed(errors(result))}. Nothing changed; the next daily run tries again")
+        if not problems and (not dearer or to in (approved, p.get("approved"))):
             os.unlink(PENDING)
             return
+        reason = listed(problems) or "; ".join(dearer)
     if not before:
         raise Stop(f"an update was cut short, its record {PENDING} is damaged and claude does not start. "
                    f"Fix by hand: npm install -g {PKG}")
-    go_back(prefix, before, f"an earlier update to Claude Code {to} was cut short")
+    go_back(prefix, before, f"an earlier update to Claude Code {to} was cut short ({reason})")
 
 
 def baseline(result):
@@ -256,7 +262,7 @@ def check(dry, approved):
     prefix = npm("prefix", "-g")
     root = os.path.join(prefix, "lib")
     if not dry:
-        recover(prefix)
+        recover(prefix, approved)
     elif os.path.exists(PENDING):
         raise Stop("an earlier update was cut short; run fhc-model-check without --dry-run to undo it")
     cur, binary = installed(root)
@@ -298,7 +304,7 @@ def check(dry, approved):
                    f"To accept, run: fhc-model-check --approve {latest}")
     if dry:
         return f"dry run: Claude Code {latest} passed and would replace {cur}"
-    write("pending.json", {"from": cur, "to": latest})
+    write("pending.json", {"from": cur, "to": latest, "approved": approved})
     try:
         npm("install", "-g", "--no-audit", "--no-fund", f"{PKG}@{latest}")
     except Stop as e:
@@ -384,22 +390,20 @@ def main():
         return 1
     LOCK.append(lock)
     for sig in (signal.SIGTERM, signal.SIGHUP):  # so that npm is stopped too, as on Ctrl-C
-        signal.signal(sig, lambda n, _: sys.exit(128 + n))
+        if signal.getsignal(sig) != signal.SIG_IGN:                  # nohup asked to ignore it
+            signal.signal(sig, lambda n, _: sys.exit(128 + n))
     hold = paused()
-    holding = hold and not (a.dry_run or a.approve)
-    if holding and not os.path.exists(PENDING):
-        print(f"fhc-model-check: paused until {hold}")
-        if not notice() or not read("status.json").get("alert", True):     # an open alert or a damaged file stays
-            write("status.json", {"time": dt.datetime.now().isoformat(timespec="seconds"), "alert": False,
-                                  "message": f"paused until {hold}"})
-        return 0
     code = 0
     try:
-        if holding:                              # a pause does not hold up an undo, and an undo does not end a pause
-            recover(npm("prefix", "-g"))
-            message = f"paused until {hold}"
-        else:
-            message = check(a.dry_run, a.approve)
+        if hold and not (a.dry_run or a.approve):
+            if os.path.exists(PENDING):          # a pause does not hold up an undo, and an undo does not end a pause
+                recover(npm("prefix", "-g"))
+            print(f"fhc-model-check: paused until {hold}")
+            if not notice() or not read("status.json").get("alert", True):     # an open alert or a damaged file stays
+                write("status.json", {"time": dt.datetime.now().isoformat(timespec="seconds"), "alert": False,
+                                      "message": f"paused until {hold}"})
+            return 0
+        message = check(a.dry_run, a.approve)
     except Stop as e:
         message, code = str(e), e.code
         if a.approve and "cut short" in message:
