@@ -59,8 +59,8 @@ class ModelCheckTest(unittest.TestCase):
             os.chmod(self.path(name), 0o755)
         self.env = {"HOME": self.home, "PATH": self.path("bin") + os.pathsep + os.environ["PATH"],
                     "ANTHROPIC_MODEL": "claude-opus-4-8"}
-        self.registry("2.1.1", {"2.1.1": OLD})
-        subprocess.run(["npm", "install", "-g", "x@2.1.1"], env=self.env, check=True)
+        self.registry("2.1.9", {"2.1.9": OLD})
+        subprocess.run(["npm", "install", "-g", "x@2.1.9"], env=self.env, check=True)
 
     def path(self, *p):
         return os.path.join(self.home, *p)
@@ -70,7 +70,7 @@ class ModelCheckTest(unittest.TestCase):
             json.dump({"latest": latest, "versions": versions, **more}, f)
 
     def offer(self, change, **more):
-        self.registry("2.1.10", {"2.1.1": OLD, "2.1.10": {**OLD, **change}}, **more)    # 10 > 1 only as a number
+        self.registry("2.1.10", {"2.1.9": OLD, "2.1.10": {**OLD, **change}}, **more)    # 10 > 9 only as a number
 
     def run_tool(self, *a, code=0):
         p = subprocess.run([TOOL, *a], env=self.env, capture_output=True, text=True)
@@ -114,14 +114,14 @@ class ModelCheckTest(unittest.TestCase):
             self.assertEqual(swap("claude-sonnet-5"), "claude-sonnet-5-6", bad)
 
     def test_nothing_newer(self):
-        self.assertIn("2.1.1 is the latest", self.run_tool())
+        self.assertIn("2.1.9 is the latest", self.run_tool())
         self.assertEqual(self.global_installs(), [])
         self.assertEqual(self.state("models.json")["models"]["opus"], "claude-opus-5-6")
 
     def test_failing_name_blocks_the_update(self):
         self.offer({"fable": None})
         self.assertIn("fable", self.run_tool(code=1))
-        self.assertEqual((self.version(), self.global_installs()), ("2.1.1", []))
+        self.assertEqual((self.version(), self.global_installs()), ("2.1.9", []))
         self.assertIn("2.1.10 was not installed", self.run_tool("--notice"))
 
     def test_older_or_wrong_model_blocks_the_update(self):
@@ -137,41 +137,41 @@ class ModelCheckTest(unittest.TestCase):
         n = self.run_tool("--notice")
         self.assertIn("claude-sonnet-6 at $3", n)
         self.assertIn("--approve 2.1.10", n)
-        self.run_tool("--approve", "2.1.9", code=2)
-        self.assertEqual(self.version(), "2.1.1")
+        self.run_tool("--approve", "2.1.8", code=2)
+        self.assertEqual(self.version(), "2.1.9")
         self.run_tool("--approve", "2.1.10")
         self.assertEqual(self.version(), "2.1.10")
         self.assertEqual(self.run_tool("--notice"), "")
 
     def test_goes_back_when_the_installed_copy_fails(self):
         self.offer({}, broken_global=["2.1.10"])
-        self.assertIn("2.1.1 was put back", self.run_tool(code=1))
-        self.assertEqual(self.version(), "2.1.1")
+        self.assertIn("2.1.9 was put back", self.run_tool(code=1))
+        self.assertEqual(self.version(), "2.1.9")
         self.assertEqual(len(self.global_installs()), 2)               # it was installed, then taken back
 
     def test_going_back_fails_loudly(self):
-        self.offer({}, broken_global=["2.1.10"], npm_fails=["2.1.1"])
+        self.offer({}, broken_global=["2.1.10"], npm_fails=["2.1.9"])
         self.run_tool(code=1)
-        self.assertIn("Fix by hand: npm install -g @anthropic-ai/claude-code@2.1.1", self.run_tool("--notice"))
+        self.assertIn("Fix by hand: npm install -g @anthropic-ai/claude-code@2.1.9", self.run_tool("--notice"))
 
     def test_outage_is_not_blamed_on_the_new_version(self):
         dead = {**OLD, "opus": None}
-        self.registry("2.1.1", {"2.1.1": dead})
-        subprocess.run(["npm", "install", "-g", "x@2.1.1"], env=self.env, check=True)
-        self.registry("2.1.10", {"2.1.1": dead, "2.1.10": dead})
+        self.registry("2.1.9", {"2.1.9": dead})
+        subprocess.run(["npm", "install", "-g", "x@2.1.9"], env=self.env, check=True)
+        self.registry("2.1.10", {"2.1.9": dead, "2.1.10": dead})
         self.assertIn("could not test", self.run_tool(code=1))
-        self.assertEqual(self.version(), "2.1.1")
+        self.assertEqual(self.version(), "2.1.9")
 
     def test_dry_run_changes_nothing(self):
         self.offer({"opus": ["claude-opus-5-7", 4]})
-        self.assertIn("would replace 2.1.1", self.run_tool("--dry-run"))
+        self.assertIn("would replace 2.1.9", self.run_tool("--dry-run"))
         self.assertEqual(self.global_installs(), [])
         self.assertEqual(os.listdir(self.path(".local/state/fhc-models")), ["lock"])
 
     def test_hold_pauses_until_its_date(self):
         self.offer({})
         os.makedirs(self.path(".config/fhc-delegate"))
-        for days, want in ((1, "2.1.1"), (0, "2.1.10")):
+        for days, want in ((1, "2.1.9"), (0, "2.1.10")):
             with open(self.path(".config/fhc-delegate/model-check-hold"), "w") as f:
                 f.write(f"{dt.date.today() + dt.timedelta(days=days)} benchmark running\n")
             self.run_tool()
