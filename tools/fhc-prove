@@ -164,6 +164,33 @@ def kill_group(proc, grace=5.0):
 
 LIVE = []   # process groups to kill on exit or signal
 STOP_SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)   # all three stop fhc-prove the same way
+HOLD = {"on": False, "signal": None}   # while on, on_signal only records the signal
+
+
+def on_signal(signum, frame):
+    if HOLD["on"]:
+        HOLD["signal"] = signum
+        return
+    # once: a second signal during the cleanup in main() must not cut it short
+    for s in STOP_SIGNALS:
+        signal.signal(s, signal.SIG_IGN)
+    raise KeyboardInterrupt
+
+
+def start_live(cmd, **kw):
+    """Start a shell command in its own process group and record it in LIVE. A signal in between waits until the
+    process is recorded, or the cleanup would miss it. The signals are not blocked or ignored: the child would
+    inherit that."""
+    HOLD["on"] = True
+    try:
+        p = subprocess.Popen(cmd, shell=True, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             start_new_session=True, **kw)
+        LIVE.append(p)
+        return p
+    finally:
+        HOLD["on"] = False      # before the check: a signal from here on raises by itself
+        if HOLD["signal"] is not None:
+            on_signal(HOLD["signal"], None)
 
 
 def run_logged(cmd, cwd, logpath, timeout, env):
@@ -172,9 +199,7 @@ def run_logged(cmd, cwd, logpath, timeout, env):
     with open(logpath, "w") as lf:
         lf.write("$ %s\n(cwd: worktree)\n\n" % cmd)
         lf.flush()
-        p = subprocess.Popen(cmd, shell=True, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT,
-                             stdin=subprocess.DEVNULL, env=env, start_new_session=True)
-        LIVE.append(p)
+        p = start_live(cmd, cwd=cwd, stdout=lf, env=env)
         timed_out = False
         try:
             code = p.wait(timeout=timeout)
@@ -279,9 +304,7 @@ def run_visual(spec, side, wt_path, out, demo_abs, env, harness):
     app_log = open(os.path.join(d, "app.log"), "w")
     app_log.write("$ %s\n\n" % spec["setup"])
     app_log.flush()
-    app = subprocess.Popen(spec["setup"], shell=True, cwd=wt_path, stdout=app_log, stderr=subprocess.STDOUT,
-                           stdin=subprocess.DEVNULL, env=side_env, start_new_session=True)
-    LIVE.append(app)
+    app = start_live(spec["setup"], cwd=wt_path, stdout=app_log, env=side_env)
     try:
         ready_timeout = float(spec.get("ready_timeout", 60))
         deadline = time.time() + ready_timeout
@@ -572,11 +595,6 @@ def main(argv=None):
         repo, ".fhc", "proof", started.strftime("%Y%m%d-%H%M%S"))
     wts = None
 
-    def on_signal(signum, frame):
-        # once: a second signal during the cleanup below must not cut it short
-        for s in STOP_SIGNALS:
-            signal.signal(s, signal.SIG_IGN)
-        raise KeyboardInterrupt
     for s in STOP_SIGNALS:      # set explicitly: a background job may have started with SIGINT ignored
         signal.signal(s, on_signal)
     try:

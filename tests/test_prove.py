@@ -68,6 +68,29 @@ def pid_alive(pid):
         return True
 
 
+# A sitecustomize.py for fhc-prove: Popen returns only once GO exists, so a signal sent before that arrives after the
+# child has started and before fhc-prove has recorded it. GAP gets the command, proof that the shim was active.
+GAP_SHIM = """import os, subprocess, time
+CMD, GAP, GO = %r
+init = subprocess.Popen.__init__
+
+def slow_init(self, args, *a, **kw):
+    init(self, args, *a, **kw)
+    if args == CMD and kw.get("shell") and kw.get("start_new_session"):
+        with open(GAP, "a") as f:
+            f.write(args)
+        deadline = time.time() + 60
+        while not os.path.exists(GO):
+            if time.time() > deadline:
+                with open(GAP, "a") as f:
+                    f.write(" (gap ended without the test)")
+                break
+            time.sleep(0.05)
+
+subprocess.Popen.__init__ = slow_init
+"""
+
+
 class ProveBase(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -279,30 +302,53 @@ class Robustness(ProveBase):
                                                                            else ""))
         self.assert_clean_after()
 
-    def interrupt(self, sig, ignore_at_start=False):
-        """Start fhc-prove with a targeted test that hangs, send sig once the test runs, and check that fhc-prove
-        exits and leaves no worktree, temp dir or test process behind."""
+    def interrupt(self, sig, ignore_at_start=False, stage="targeted", in_gap=False):
+        """Start fhc-prove with a targeted test (or, with stage="setup", an app) that hangs, send sig once it runs,
+        and check that fhc-prove exits and leaves no worktree, temp dir or started process behind. With in_gap, sig
+        arrives before fhc-prove has recorded the process (see GAP_SHIM)."""
         self.make("no-demo")
         t = os.path.realpath(self.tmp.name)
         pidfile = os.path.join(t, "test.pid")
         tmpdir = os.path.join(t, "tmp")
         os.makedirs(tmpdir)
         spec = os.path.join(t, "spec.json")
-        writef(spec, json.dumps({"tests": {"targeted": "echo $$ > '%s'; exec sleep 60" % pidfile, "timeout": 120}}))
+        hang = "echo $$ > '%s'; exec sleep 60" % pidfile
+        if stage == "setup":        # never answers, so the demo (and playwright) is never reached
+            demo = os.path.join(t, "demo.js")
+            writef(demo, "")
+            writef(spec, json.dumps({"tests": {"targeted": "true"}, "setup": hang, "demo": demo,
+                                     "url": "http://127.0.0.1:%d/" % self.port}))
+        else:
+            writef(spec, json.dumps({"tests": {"targeted": hang, "timeout": 120}}))
+        env = dict(self.env, TMPDIR=tmpdir)
+        gap, go = os.path.join(t, "gap"), os.path.join(t, "go")
+        if in_gap:
+            shim = os.path.join(t, "shim")
+            os.makedirs(shim)
+            writef(os.path.join(shim, "sitecustomize.py"), GAP_SHIM % ((hang, gap, go),))
+            env["PYTHONPATH"] = os.pathsep.join(filter(None, [shim, env.get("PYTHONPATH")]))
         args = [sys.executable, PROVE, "--repo", self.repo, "--base", self.base, "--change", self.change,
                 "--spec", spec, "--out", self.out]
 
         def pre():
             if ignore_at_start:     # what a non-interactive shell does for a background job
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
-        p = subprocess.Popen(args, env=dict(self.env, TMPDIR=tmpdir), stdout=subprocess.PIPE,
+
+        def kill_started():         # however the test ends
+            if os.path.exists(pidfile) and readf(pidfile).strip() and pid_alive(int(readf(pidfile))):
+                os.kill(int(readf(pidfile)), signal.SIGKILL)
+        self.addCleanup(kill_started)
+        p = subprocess.Popen(args, env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, text=True, preexec_fn=pre)
         try:
             deadline = time.time() + 60
             while not (os.path.exists(pidfile) and readf(pidfile).strip()) and time.time() < deadline:
                 time.sleep(0.1)
             test_pid = int(readf(pidfile))
+            while in_gap and not (os.path.exists(gap) and readf(gap)) and time.time() < deadline:
+                time.sleep(0.1)
             p.send_signal(sig)
+            writef(go, "")
             try:
                 out, err = p.communicate(timeout=20)
             except subprocess.TimeoutExpired:
@@ -313,10 +359,9 @@ class Robustness(ProveBase):
             if p.poll() is None:
                 p.kill()
                 p.communicate()
-        alive = pid_alive(test_pid)
-        if alive:
-            os.kill(test_pid, signal.SIGKILL)
-        self.assertFalse(alive, "the test command was left running")
+        if in_gap:
+            self.assertEqual(readf(gap) if os.path.exists(gap) else None, hang, "the shim did not widen the gap")
+        self.assertFalse(pid_alive(test_pid), "the %s command was left running" % stage)
         self.assertEqual(os.listdir(tmpdir), [], "temp dir left behind")
         self.assertEqual(len(self.git("worktree", "list").strip().splitlines()), 1, "worktrees left registered")
         self.assertIn("interrupted", err)
@@ -330,6 +375,12 @@ class Robustness(ProveBase):
 
     def test_sigterm_cleans_up(self):
         self.interrupt(signal.SIGTERM)
+
+    def test_signal_before_test_command_is_recorded(self):
+        self.interrupt(signal.SIGTERM, in_gap=True)
+
+    def test_signal_before_app_is_recorded(self):
+        self.interrupt(signal.SIGTERM, stage="setup", in_gap=True)
 
 
 class ReadImagesOnlyHook(unittest.TestCase):
