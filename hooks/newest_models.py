@@ -4,7 +4,7 @@
 NEWEST maps each family to its newest Claude API model id. Source: Anthropic's models overview
 (platform.claude.com/docs/en/about-claude/models/overview), read 2026-12-21. tools/fhc-model-check, when its daily timer
 is on, records the ids that Claude Code's model names really ran as in models.json (state_dir()); where that file names
-a newer model than NEWEST, it wins, so a release needs no edit here.
+a newer model than NEWEST, it wins, so a release needs no edit here (except for mythos, which it does not call).
 
 newest(model) takes a --model value and returns the id to run instead, or None to keep it. A claude-* id of a known
 family that is not that family's newest id is swapped (claude-fable-5-1 -> claude-fable-5-2,

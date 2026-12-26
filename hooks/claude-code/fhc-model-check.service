@@ -4,5 +4,5 @@ Description=fhc-model-check: update Claude Code when the new version passes a re
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/fhc-model-check
-TimeoutStartSec=3600
+TimeoutStartSec=7200
 Nice=10

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the fhc-delegate Claude Code hooks and the weekly fhc-audit timer from this clone.
+"""Install the fhc-delegate Claude Code hooks and the fhc-audit and fhc-model-check timers from this clone.
 
 Run by `fhc-update --links` (skipped when FHC_NO_CLAUDE_HOOKS=1). Idempotent. What it does, under $HOME:
   ~/.claude/hooks/{fhc-scope.sh, fhc-nudge-counter.sh, fhc-nudge-stop.sh, fhc-delegate-guard.sh,

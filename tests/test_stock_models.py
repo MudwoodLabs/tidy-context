@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 
+os.environ["XDG_STATE_HOME"] = os.devnull      # not this machine's own models.json (fhc-model-check)
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(TESTS)
 sys.path.insert(0, os.path.join(ROOT, "hooks"))
