@@ -9,6 +9,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 SUT="${SUT_DIR:-$(dirname "$HERE")}"
 STOP="$SUT/fhc-nudge-stop.sh"; COUNTER="$SUT/fhc-nudge-counter.sh"
 W="$(mktemp -d)"; trap 'rm -rf "$W"' EXIT
+# the physical path, as in claude_hooks_scope.sh: macOS's temp dir is behind a symlink (/var -> /private/var), and the list
+# entries written below are compared as written with a cwd's given and physical path
+W="$(cd -P "$W" && pwd -P)"
 unset FHC_RUN_DIR FHC_NUDGE_STOP_MIN FHC_NUDGE_WHY_MIN FHC_NUDGE_THRESHOLD FHC_EXEMPT_PATHS FHC_DELEGATE_MODE
 export FHC_NUDGE_THRESHOLD=1000 FHC_NUDGE_CONFIG=/nonexistent
 export FHC_GUARDED_REPOS="$W/repos" FHC_GUARDED_PATHS="$W/paths"
@@ -230,7 +233,7 @@ done <<<"$BULLETS"
 sd="$W/text"; mkdir -p "$sd/sess"; echo "8 8 0 8 0" >"$sd/sess/state"
 msg="$(jq -nc --arg c "$W/orig" --arg t "$WB" '{session_id:"sess",cwd:$c,transcript_path:$t}' | FHC_NUDGE_STATE_DIR="$sd" "$STOP" | jq -r .reason)"
 chk "block text does not judge the reason" "0" "$(grep -cE 'is not one of|without launching' <<<"$msg")"
-chk "block text: what was seen, and what to do" "4" "$(grep -oE 'recognised no known reason|hand it to fhc now|say which of the fhc-delegate skill.s checks the work failed|the next stop is not blocked' <<<"$msg" | wc -l)"
+chk "block text: what was seen, and what to do" "4" "$(grep -oE 'recognised no known reason|hand it to fhc now|say which of the fhc-delegate skill.s checks the work failed|the next stop is not blocked' <<<"$msg" | wc -l | tr -d ' ')"   # BSD wc pads with spaces
 names="$(sed -nE 's/.*Known reasons: ([^.]*)\. .*/\1/p' <<<"$msg" | sed 's/; /\n/g')"
 chk "block text lists the known reasons (20 or more)" yes "$([ "$(grep -c . <<<"$names")" -ge 20 ] && echo yes || echo "[$names]")"
 while IFS= read -r w; do
@@ -294,7 +297,9 @@ done
 # fhc-local counts by what it printed, not by the command: off, busy or refused means nothing was handed over
 # local_case EXPECT(launch|not) COMMAND STDOUT [RESPONSE_SHAPE]
 local_case() {
-  local sd="$W/l$n" st want="6 6 0 6 0" shape="${4:-{stdout:\$o,stderr:\"\"\}}"; n=$((n+1))
+  local sd="$W/l$n" st want="6 6 0 6 0" shape="${4:-}"; n=$((n+1))
+  # not a ${4:-default}: bash 3.2 keeps the backslash of an escaped brace there, and jq rejects the filter
+  [ -n "$shape" ] || shape='{stdout:$o,stderr:""}'
   [ "$1" = launch ] && want="5 0 0 5 1"
   mkdir -p "$sd/sess"; echo "5 5 0 5" >"$sd/sess/state"
   jq -nc --arg c "$W/orig" --arg k "$2" --arg o "$3" '{session_id:"sess",cwd:$c,tool_name:"Bash",tool_input:{command:$k},tool_response:'"$shape"'}' \

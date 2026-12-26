@@ -30,7 +30,9 @@ runner="([^ ;&|]*/)?(${runners})([[:space:]]|$|[;)&|])"
 grep -qE "${lead}${prefix}${runner}" <<<"$cmd" || exit 0
 grep -qE '(^|[^A-Za-z0-9_])FHC_ARM=stock([^A-Za-z0-9_]|$)' <<<"$cmd" && exit 0
 
-dir="$(sed -nE 's/^[[:space:]]*cd[[:space:]]+("?)([^";&|]+)\1[[:space:]]*(&&|;).*/\2/p' <<<"$cmd" | sed 's/[[:space:]]*$//')"
+# Quoted and unquoted are two expressions: BSD sed does not match a backreference to an empty "? group.
+dir="$(sed -nE -e 's/^[[:space:]]*cd[[:space:]]+"([^";&|]+)"[[:space:]]*(&&|;).*/\1/p' -e t \
+  -e 's/^[[:space:]]*cd[[:space:]]+([^";&|]+)(&&|;).*/\1/p' <<<"$cmd" | sed 's/[[:space:]]*$//')"
 [ -z "$dir" ] && dir="$(grep -oE 'git -C [^ ]+' <<<"$cmd" | head -1 | cut -d' ' -f3)"
 [ -z "$dir" ] && dir="$cwd"
 dir="${dir/#\~/$HOME}"; [ -z "$dir" ] && dir="."

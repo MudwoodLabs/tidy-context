@@ -68,9 +68,10 @@ and a weekly audit. `FHC_NO_CLAUDE_HOOKS=1 fhc-update --links` skips this step.
 | `fhc-nudge-stop.sh` (Stop) | blocks the end of a turn once, when it made 3 or more hands-on calls (`FHC_NUDGE_STOP_MIN`) and has no `Ran on:` line, or posted a report without one, or made 8 or more (`FHC_NUDGE_WHY_MIN`) with no fhc launch seen and its last `Ran on:` line says stock with a `why:` in which it recognises none of the known reasons (list at the top of the script; "browser" needs a browser tool call in the turn). The last rule is off when the mode is `stock` |
 | `fhc-delegate-reminder.sh` (SessionStart) | one line of context: delegable work goes through the skill |
 
-**The hooks need bash 4 or newer, `flock` and `jq`.** macOS ships bash 3.2 and no `flock`; with macOS's own bash the counter
-and the Stop hook do nothing, silently. The guard and the reminder do not use `flock` and also ran under bash 3.2 (tried on
-Linux; not tried on a Mac). To use all four there, install the three and put the new bash first on the `PATH` Claude Code gets.
+**The hooks need `bash` (macOS's own 3.2 works), `jq` and, for the counter and the Stop hook, `flock`.** macOS ships no
+`flock`: install one (for example `brew install flock`), because without it they do nothing, silently. Those two hooks also
+look in `/opt/homebrew/bin` and `/usr/local/bin`, after the `PATH` Claude Code gives them; the guard and the reminder use only
+that `PATH`.
 
 **Scope is on by default**: every directory under your home folder, except prefixes in
 `~/.config/fhc-delegate/exempt-paths` (created with `~/.claude`, `~/.config`, `~/.cache`, `~/.local`, `/tmp`).
