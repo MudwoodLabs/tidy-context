@@ -31,6 +31,14 @@ jobs:
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
           bwrap --unshare-user --unshare-pid --unshare-net --ro-bind / / --proc /proc true
+      # Without flock, tests/test_claude_hooks.py skips the hook suites and still reports OK, which hid hooks that did
+      # nothing on macOS. The loop fails the job when a tool they need is missing.
+      - name: Install flock (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install flock
+          for t in bash jq git flock; do command -v "$t" || { echo "missing: $t"; exit 1; }; done
+          /usr/bin/env bash --version | head -1
       # Run directly (no pipe) so the exit code decides; -v lists every skipped test with its reason.
       - name: Run tests
         env:
