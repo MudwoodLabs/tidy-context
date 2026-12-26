@@ -193,7 +193,7 @@ class ModelCheckTest(unittest.TestCase):
         self.assertIn("opus claude-opus-5-6 -> claude-opus-5-7", self.run_tool())
 
     def test_killed_after_install_is_undone_by_the_next_run(self):
-        self.offer({}, killed=["2.1.10"])
+        self.offer({}, killed=["2.1.10"], broken_global=["2.1.10"])
         self.run_tool(code=-9)
         self.assertEqual(self.version(), "2.1.10")
         self.offer({})
@@ -211,7 +211,7 @@ class ModelCheckTest(unittest.TestCase):
         return self.path(".local/state/fhc-models/pending.json")
 
     def test_interrupt_stops_npm_and_its_children(self):
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             self.offer({}, slow=["2.1.10"])
             p = subprocess.Popen([TOOL], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for _ in range(200):
@@ -245,6 +245,56 @@ class ModelCheckTest(unittest.TestCase):
         self.assertIn("cut short", self.run_tool("--dry-run", code=1))
         self.run_tool(code=1)
         self.assertEqual(self.version(), "2.1.9")
+
+    def pause(self):
+        os.makedirs(self.path(".config/fhc-delegate"), exist_ok=True)
+        with open(self.path(".config/fhc-delegate/model-check-hold"), "w") as f:
+            f.write(f"{dt.date.today() + dt.timedelta(days=3)} benchmark\n")
+
+    def test_leftover_pending_file_does_not_end_a_pause(self):
+        self.offer({})
+        os.makedirs(self.path(".local/state/fhc-models"))
+        with open(self.pending(), "w") as f:
+            f.write('{"from": "2.1.9", "to": "2.1.10"}')
+        self.pause()
+        self.assertIn("paused", self.run_tool())
+        self.assertEqual(self.version(), "2.1.9")
+
+    def test_interrupted_version_that_passes_is_kept(self):
+        self.kill_mid_update()
+        subprocess.run(["npm", "install", "-g", "x@2.1.10"], env=self.env, check=True)
+        self.pause()
+        self.run_tool()
+        self.assertEqual(self.version(), "2.1.10")
+        self.kill_mid_update_to_dearer()
+
+    def kill_mid_update_to_dearer(self):
+        with open(self.path(".local/state/fhc-models/models.json"), "w") as f:
+            json.dump({"models": {"opus": "claude-opus-5-6"}, "price_per_mtok_in": {"opus": 1}}, f)
+        with open(self.pending(), "w") as f:
+            f.write('{"from": "2.1.9", "to": "2.1.10"}')
+        self.run_tool(code=1)
+        self.assertEqual(self.version(), "2.1.9")
+
+    def test_no_check_runs_beside_a_leftover_npm(self):
+        self.offer({}, slow=["2.1.10"])
+        p = subprocess.Popen([TOOL], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(200):
+            if os.path.exists(self.path("started")):
+                break
+            time.sleep(0.05)
+        p.kill()
+        p.wait()
+        r = subprocess.run([TOOL], env=self.env, capture_output=True, text=True)
+        subprocess.run(["pkill", "-KILL", "-f", self.path("bin/npm")])
+        self.assertIn("another check is running", r.stderr)
+
+    def test_fix_by_hand_stays_visible(self):
+        self.offer({}, broken_global=["2.1.10"], npm_fails=["2.1.9"])
+        self.run_tool(code=1)
+        old = dt.datetime.now().timestamp() - 3 * 3600
+        os.utime(self.pending(), (old, old))
+        self.assertIn("Fix by hand", self.run_tool("--notice"))
 
     def test_approve_after_a_kill_says_it_was_not_acted_on(self):
         self.kill_mid_update()

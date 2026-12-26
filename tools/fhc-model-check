@@ -82,10 +82,14 @@ def write(name, data):
     os.replace(tmp, os.path.join(STATE, name))
 
 
+LOCK = []                                        # the open lock file; npm holds it too, so no check runs beside a leftover npm
+
+
 def npm(*args, timeout=900):
     try:
         p = subprocess.Popen(["npm", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             stdin=subprocess.DEVNULL, start_new_session=True)
+                             stdin=subprocess.DEVNULL, start_new_session=True,
+                             pass_fds=[f.fileno() for f in LOCK])
     except OSError as e:
         raise Stop(f"npm {args[0]} did not run: {e}")
     try:
@@ -195,14 +199,19 @@ def recover(prefix):
     if not os.path.exists(PENDING):
         return
     try:
-        now = installed(os.path.join(prefix, "lib"))[0]
+        now, binary = installed(os.path.join(prefix, "lib"))
     except Stop:
-        now = None
+        now = binary = None
     p = read("pending.json")
     before, to = p.get("from"), p.get("to")
     if now and works(prefix, now) and (now != to or not before):
         os.unlink(PENDING)                       # the old version, or one a person put there: leave it
         return
+    if now and works(prefix, now):               # the new version is there whole: keep it if it passes after all
+        result = probe(binary)
+        if not errors(result) and judge(baseline(result), result) == ({}, []):
+            os.unlink(PENDING)
+            return
     if not before:
         raise Stop(f"an update was cut short, its record {PENDING} is damaged and claude does not start. "
                    f"Fix by hand: npm install -g {PKG}")
@@ -316,12 +325,19 @@ def paused():
 
 
 def notice():
+    pending = 0
     try:
-        if time.time() - os.stat(PENDING).st_mtime > 2 * 3600:       # younger: that update may still be running
-            return "fhc-model-check: an update of Claude Code was cut short. Run fhc-model-check to undo it"
+        pending = os.stat(PENDING).st_mtime
     except OSError:
         pass
     s = read("status.json")
+    if pending and time.time() - pending > 2 * 3600:                 # younger: that update may still be running
+        try:
+            told = s.get("alert") and dt.datetime.fromisoformat(s["time"]).timestamp() >= int(pending)
+        except (KeyError, TypeError, ValueError):
+            told = False
+        if not told:                             # else the later alert below says what to do
+            return "fhc-model-check: an update of Claude Code was cut short. Run fhc-model-check to undo it"
     if not s:
         if os.path.exists(os.path.join(STATE, "status.json")):
             return "fhc-model-check: its status file is damaged"
@@ -366,9 +382,12 @@ def main():
     except OSError:
         print("fhc-model-check: another check is running", file=sys.stderr)
         return 1
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))          # so that npm is stopped too, as on Ctrl-C
+    LOCK.append(lock)
+    for sig in (signal.SIGTERM, signal.SIGHUP):  # so that npm is stopped too, as on Ctrl-C
+        signal.signal(sig, lambda n, _: sys.exit(128 + n))
     hold = paused()
-    if hold and not (a.dry_run or a.approve or os.path.exists(PENDING)):
+    holding = hold and not (a.dry_run or a.approve)
+    if holding and not os.path.exists(PENDING):
         print(f"fhc-model-check: paused until {hold}")
         if not notice() or not read("status.json").get("alert", True):     # an open alert or a damaged file stays
             write("status.json", {"time": dt.datetime.now().isoformat(timespec="seconds"), "alert": False,
@@ -376,7 +395,11 @@ def main():
         return 0
     code = 0
     try:
-        message = check(a.dry_run, a.approve)
+        if holding:                              # a pause does not hold up an undo, and an undo does not end a pause
+            recover(npm("prefix", "-g"))
+            message = f"paused until {hold}"
+        else:
+            message = check(a.dry_run, a.approve)
     except Stop as e:
         message, code = str(e), e.code
         if a.approve and "cut short" in message:
