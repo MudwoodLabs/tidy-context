@@ -55,10 +55,10 @@ class ReadmeClaims(unittest.TestCase):
     def test_hook_requirements_are_stated(self):
         section = self.flat.split("### Delegation hooks for stock Claude Code")[1].split("## Use in any project")[0]
         self.assertIn("need `bash` (macOS's own 3.2 works), `jq` and, for the counter and the Stop hook, `flock`", section)
-        self.assertIn("without it they do nothing, silently", section)
+        self.assertIn("Without it the counter does nothing, silently, and the Stop hook only checks posted reports", section)
 
     @unittest.skipIf(NEEDS, f"the hooks need {', '.join(NEEDS)} (not installed here)")
-    def test_without_flock_counter_and_stop_do_nothing_and_the_guard_works(self):
+    def test_without_flock_the_counter_does_nothing_stop_only_checks_posts_and_the_guard_works(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         proj, exempt, tp = (os.path.join(d, n) for n in ("proj", "exempt", "t.jsonl"))
@@ -67,6 +67,11 @@ class ReadmeClaims(unittest.TestCase):
         with open(tp, "w") as f:
             f.write('{"type":"user","message":{"content":"go"}}\n'
                     '{"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}}\n')
+        tp_posted = os.path.join(d, "posted.jsonl")
+        with open(tp_posted, "w") as f:
+            f.write('{"type":"user","message":{"content":"go"}}\n' + json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "mcp__claude-code-remote__send_message",
+                 "input": {"session_id": "s", "visibility": "posted_to_shared_channel", "message": "done"}}]}}) + "\n")
         tools = ("bash", "env", "jq", "git", "awk", "sed", "grep", "cat", "dirname", "readlink", "head", "tail", "mkdir",
                  "tr", "wc", "cut")
         for have_flock in (True, False):                       # True is the control: the same setup does block
@@ -83,6 +88,8 @@ class ReadmeClaims(unittest.TestCase):
             stop = run("fhc-nudge-stop.sh", transcript_path=tp)
             self.assertEqual(stop.returncode, 0, stop.stderr)
             self.assertEqual('"block"' in stop.stdout, have_flock)
+            posted = run("fhc-nudge-stop.sh", transcript_path=tp_posted)       # needs no state file, so no flock
+            self.assertIn('"block"', posted.stdout)
             self.assertIn('"deny"', run("fhc-delegate-guard.sh", tool_name="Bash", tool_input={"command": "pytest"}).stdout)
 
 
@@ -121,6 +128,23 @@ class ReadmeClaims(unittest.TestCase):
         defaults = os.pathsep.join(("/opt/homebrew/bin", "/usr/local/bin"))
         if shutil.which("flock", path=defaults):                                 # e.g. a Mac with Homebrew flock
             self.assertTrue(blocks("st-default", path))
+
+    @unittest.skipIf(NEEDS, f"the hooks need {', '.join(NEEDS)} (not installed here)")
+    def test_guard_and_reminder_find_jq_in_the_appended_directories(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        proj, path, extra = (os.path.join(d, n) for n in ("proj", "bin", "extra"))
+        for p in (proj, path, extra):
+            os.mkdir(p)
+        for t in ("bash", "env", "git", "awk", "sed", "grep", "cat", "dirname", "readlink", "head", "cut", "tr"):
+            os.symlink(shutil.which(t), os.path.join(path, t))
+        os.symlink(shutil.which("jq"), os.path.join(extra, "jq"))
+        for hook, want in (("fhc-delegate-guard.sh", '"deny"'), ("fhc-delegate-reminder.sh", "additionalContext")):
+            for extra_path, found in ((extra, True), ("", False)):
+                r = subprocess.run([os.path.join(HOOKS, hook)], capture_output=True, text=True, input=json.dumps(
+                    {"session_id": "s", "cwd": proj, "tool_name": "Bash", "tool_input": {"command": "pytest"}}),
+                    env={"HOME": d, "PATH": path, "FHC_HOOK_EXTRA_PATH": extra_path})
+                self.assertEqual(want in r.stdout, found, f"{hook} {extra_path!r}: {r.stdout}{r.stderr}")
 
 
 class Separators(unittest.TestCase):

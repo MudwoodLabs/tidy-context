@@ -6,6 +6,9 @@
 # else `git -C DIR`, else the session cwd): a listed repo or guarded-paths prefix, or by default any
 # directory under $HOME that is not under a prefix in exempt-paths. Fails open.
 set -uo pipefail
+# jq: Homebrew's directories go LAST on PATH, as in fhc-nudge-counter.sh (FHC_HOOK_EXTRA_PATH replaces them, empty: none).
+extra="${FHC_HOOK_EXTRA_PATH-/opt/homebrew/bin:/usr/local/bin}"
+[ -z "$extra" ] || PATH="${PATH:+$PATH:}$extra"
 input="$(cat)"
 [ "$(jq -r '.tool_name // "Bash"' <<<"$input")" = "Bash" ] || exit 0
 [ -n "${FHC_RUN_DIR:-}" ] && exit 0
@@ -30,7 +33,7 @@ runner="([^ ;&|]*/)?(${runners})([[:space:]]|$|[;)&|])"
 grep -qE "${lead}${prefix}${runner}" <<<"$cmd" || exit 0
 grep -qE '(^|[^A-Za-z0-9_])FHC_ARM=stock([^A-Za-z0-9_]|$)' <<<"$cmd" && exit 0
 
-# Quoted and unquoted are two expressions: BSD sed does not match a backreference to an empty "? group.
+# Quoted and unquoted are two expressions, without a backreference: in macOS sed -E patterns \1 is a literal 1.
 dir="$(sed -nE -e 's/^[[:space:]]*cd[[:space:]]+"([^";&|]+)"[[:space:]]*(&&|;).*/\1/p' -e t \
   -e 's/^[[:space:]]*cd[[:space:]]+([^";&|]+)(&&|;).*/\1/p' <<<"$cmd" | sed 's/[[:space:]]*$//')"
 [ -z "$dir" ] && dir="$(grep -oE 'git -C [^ ]+' <<<"$cmd" | head -1 | cut -d' ' -f3)"

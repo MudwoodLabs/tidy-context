@@ -69,9 +69,9 @@ and a weekly audit. `FHC_NO_CLAUDE_HOOKS=1 fhc-update --links` skips this step.
 | `fhc-delegate-reminder.sh` (SessionStart) | one line of context: delegable work goes through the skill |
 
 **The hooks need `bash` (macOS's own 3.2 works), `jq` and, for the counter and the Stop hook, `flock`.** macOS ships no
-`flock`: install one (for example `brew install flock`), because without it they do nothing, silently. Those two hooks also
-look in `/opt/homebrew/bin` and `/usr/local/bin`, after the `PATH` Claude Code gives them; the guard and the reminder use only
-that `PATH`.
+`flock`: install one (for example `brew install flock`). Without it the counter does nothing, silently, and the Stop hook
+only checks posted reports. All four also look for tools in `/opt/homebrew/bin` and `/usr/local/bin`, after the `PATH` Claude
+Code gives them.
 
 **Scope is on by default**: every directory under your home folder, except prefixes in
 `~/.config/fhc-delegate/exempt-paths` (created with `~/.claude`, `~/.config`, `~/.cache`, `~/.local`, `/tmp`).
