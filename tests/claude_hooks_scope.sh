@@ -124,6 +124,8 @@ guard_case "pytest outside HOME -> allow"                         allow "$W/out/
 guard_case "pytest in listed repo outside HOME -> deny"           deny  "$W/out/listed" "pytest"
 guard_case "cd into HOME repo from outside -> deny"               deny  "$W/out/plain" "cd $HOME/proj && pytest"
 guard_case "cd into exempt from HOME repo -> allow"               allow "$HOME/proj" "cd $HOME/.claude/x && pytest"
+guard_case "quoted cd into HOME repo from outside -> deny"        deny  "$W/out/plain" "cd \"$HOME/proj\" && pytest"
+guard_case "quoted cd into exempt from HOME repo -> allow"        allow "$HOME/proj" "cd \"$HOME/.claude/x\" && pytest"
 guard_case "relative cd into HOME subdir -> deny"                 deny  "$HOME/proj" "cd sub && npm test"
 guard_case "grep pytest (not a runner) -> allow"                  allow "$HOME/proj" "grep -r pytest ."
 guard_case "fhc-local --check 'pytest t' -> allow"                  allow "$HOME/proj" "fhc-local --check 'pytest t' < task.md"

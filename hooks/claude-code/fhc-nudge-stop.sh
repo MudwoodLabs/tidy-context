@@ -27,12 +27,17 @@
 # the jq parse is skipped unless that tail contains the string "posted_to_shared_channel".
 # Never blocks when stop_hook_active is true. Fails open.
 set +e
+# flock: a hook started by a desktop app can have a PATH without the Homebrew directories. They go LAST, so anything
+# already on PATH still wins. FHC_HOOK_EXTRA_PATH replaces the appended directories; set but empty appends nothing.
+extra="${FHC_HOOK_EXTRA_PATH-/opt/homebrew/bin:/usr/local/bin}"
+[ -z "$extra" ] || PATH="${PATH:+$PATH:}$extra"
 [ -n "${FHC_RUN_DIR:-}" ] && exit 0
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=fhc-scope.sh
 . "$here/fhc-scope.sh" 2>/dev/null; [ -n "${FHC_SCOPE_LOADED:-}" ] || exit 0   # scope library missing: fail open
 input="$(cat)" || exit 0
-IFS=$'\001' read -r sid cwd active tp < <(jq -r '[(.session_id//""),(.cwd//""),(.stop_hook_active//false|tostring),(.transcript_path//"")]|join("\u0001")' <<<"$input" 2>/dev/null)
+# The separator is \037: bash 3.2 (macOS) does not split on \001.
+IFS=$'\037' read -r sid cwd active tp < <(jq -r '[(.session_id//""),(.cwd//""),(.stop_hook_active//false|tostring),(.transcript_path//"")]|join("\u001f")' <<<"$input" 2>/dev/null)
 sid="${sid//[^A-Za-z0-9_-]/}"
 [ -n "$sid" ] || exit 0
 [ -n "$cwd" ] || cwd="$PWD"
@@ -161,7 +166,7 @@ if [ -n "$tp" ] && [ -r "$tp" ] \
                    and ((.input.live_status // "") == ""))
           | (.input.message // "" | if type=="string" then . else tostring end)] | last)}' 2>/dev/null)" \
     || { reset_turn; exit 0; }   # transcript unparseable or empty: fail open
-  IFS=$'\001' read -r -d '' hasposted posted < <(jq -j '[(.posted != null | tostring), (.posted // "")] | join("\u0001")' <<<"$tj" 2>/dev/null)
+  IFS=$'\037' read -r -d '' hasposted posted < <(jq -j '[(.posted != null | tostring), (.posted // "")] | join("\u001f")' <<<"$tj" 2>/dev/null)
   tlines="$(jq -r '.lines[]' <<<"$tj" 2>/dev/null)" || { reset_turn; exit 0; }
   case "$hasposted" in true|false) ;; *) reset_turn; exit 0;; esac
 fi

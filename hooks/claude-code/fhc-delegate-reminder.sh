@@ -4,6 +4,9 @@
 # tools/fhc-model-check when it has one. Never denies anything.
 # Scope: fhc_guarded in fhc-scope.sh (as fhc-delegate-guard.sh). Fails open.
 set -uo pipefail
+# jq: Homebrew's directories go LAST on PATH, as in fhc-nudge-counter.sh (FHC_HOOK_EXTRA_PATH replaces them, empty: none).
+extra="${FHC_HOOK_EXTRA_PATH-/opt/homebrew/bin:/usr/local/bin}"
+[ -z "$extra" ] || PATH="${PATH:+$PATH:}$extra"
 input="$(cat)"
 [ -n "${FHC_RUN_DIR:-}" ] && exit 0
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
