@@ -81,6 +81,7 @@ Sessions on a machine with fhc installed have this skill; a hosted session elsew
 
 1. Fresh worktree from the repo's default branch, e.g. `origin/main` or `origin/master` (one per task). Run fhc inside it.
 2. Prompt file with: the task, the finish line, "do not commit, push, deploy or touch other directories", "say plainly what you could not run; do not claim a pass you did not see", and "You are the delegated session: do this task yourself. Do not hand it to fhc, fhc-delegate or another session, and do not write a 'Ran on:' line; the session that sent this task reports the arm." The delegate loads the same CLAUDE.md files as the thread, so without that line a rule there that says to delegate work, or to end reports with the marker, applies to it too (seen 2026-12-10: a delegated run weighed delegating again and wrote its own marker, naming no arm).
+   Write briefs with the Write tool, not inside a Bash command: a deny rule can match words inside the brief text.
    When the task touches high-risk paths, the brief names the high-risk files it may edit and says every other high-risk file stays untouched. In one trial (2026-12-10, one sample), stock Claude Code edited a high-risk file despite a "Do NOT edit any file listed as high-risk" line and fhc did not, so check the diff rather than trust the line.
    For a "does bug X happen" task, the claim is the delegating session's guess, so the brief must say so:
    - State it as a hypothesis ("I suspect X"), never as background fact.
