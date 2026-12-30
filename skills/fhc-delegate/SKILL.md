@@ -9,7 +9,7 @@ Status: written from three trials on 2026-12-10; not a tested policy, the eviden
 
 ## Scope
 
-This skill is meant to apply to every task on a machine where it is installed, including a session that another session starts there. A task that fails a check below is still not skipped silently: it ends with the `Ran on: stock (not delegable: …)` marker. A session on a machine where the skill is not installed says so in its report. If one session briefs another, the brief states this rule.
+This skill is meant to apply to every task on a machine where it is installed, including a session that another session starts there. A task that fails a check below is still not skipped silently: it ends with the `Ran on: stock (not delegable: …)` marker. "Not installed here" is not a reason to skip fhc while the user has a machine with fhc that the session can reach: a session elsewhere (a cloud container, for example) hands each qualifying task to a session on that machine. If that machine cannot be reached, it asks the user before doing the task without fhc. Only a user with no such machine gets the work done without fhc and without that question, and the report says so. If one session briefs another, the brief states this rule.
 
 ## Delegate when ALL of these hold
 
@@ -39,7 +39,7 @@ The user sets the mode, in this order of precedence:
 2. the first word of `~/.config/fhc-delegate/mode` (standing setting; delete the file to return to the default),
 3. default `fhc`: every delegable task goes to fhc. fhc runs every model in the FreeHand setup unless `FHC_STOCK_MODELS` lists it (see the README); the marker's setup says which ran.
 
-Modes: `fhc` (always delegate; the default), `stock` (never delegate), `random` (opt-in, for benchmarks only: a fair coin per task, so the logged runs are an unbiased sample). Anything else makes the script exit 2; do not guess, ask the user. If the user names an arm for a task in words, use it and log mode=`user`.
+Modes: `fhc` (always delegate; the default), `stock` (never delegate). Tasks are never assigned at random, and any other value makes the script exit 2; do not guess, ask the user. If the user names an arm for a task in words, use it and log mode=`user`.
 
 ## Local models first (experimental, off by default)
 
@@ -61,13 +61,12 @@ Marker: `Ran on: fhc-local (mode fhc) · <tier> · try 1 · $0 · 312 s` (tier, 
 End the reply for every task that went through "Choose the arm" with one marker line, as plain text on its own line, so it shows in the desktop app, the terminal and the VS Code panel alike:
 
 - Delegated: `Ran on: fhc (mode fhc) · setup freehand · sonnet · $0.30 · 54 s` (setup = what fhc really ran: `freehand`, or `stock` when fhc sent the model to stock Claude Code, read from fhc's stderr line `running stock Claude Code` or the run's `setup` file; model = the `--model` value you passed; cost and wall time from its JSON result, API-equivalent list price). Sonnet runs are `setup freehand` by default, but `FHC_STOCK_MODELS` can change that on any machine, so read the run's `setup` file rather than assume it.
-- Coin flip in the opt-in `random` mode landed on stock: `Ran on: stock (mode random) · <thread model> · why: coin flip` (thread model = the model your session reports; write `model unknown` if you did not read it; add the cost only if you measured it).
-- Mode says never delegate: `Ran on: stock (mode stock) · <thread model> · why: delegation off`.
+- Mode says never delegate: `Ran on: stock (mode stock) · <thread model> · why: delegation off` (thread model = the model your session reports; write `model unknown` if you did not read it; add the cost only if you measured it).
 - Skipped because the task failed a check above: `Ran on: stock (not delegable) · <thread model> · why: <short reason>`, a few words naming the check it failed, in the project's own terms where it has them: `needs MCP`, `needs a skill`, `needs the browser`, `needs a decision from the user`, `not checkable by running something`.
 
 - The user named stock for this task: `Ran on: stock (mode user) · <thread model> · why: user chose`.
 
-Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell delegation turned off, a task that could not be delegated, and (in `random` mode only) a coin flip apart. The `why:` must name the failed check. A short read or status turn needs no more than its reason, but on a turn with 8 or more hands-on calls and no fhc launch the Stop hook questions a reason in which it recognises none of the checks (it looks for known wording and lists it).
+Every stock marker ends with `why:` (after the cost, if you write one), so a reader can tell delegation turned off apart from a task that could not be delegated. The `why:` must name the failed check. A short read or status turn needs no more than its reason, but on a turn with 8 or more hands-on calls and no fhc launch the Stop hook questions a reason in which it recognises none of the checks (it looks for known wording and lists it).
 
 Use the mode exactly as `arm.sh` printed it, or `user` when the user named the arm. Never write a cost you did not read from a result. The marker is separate from the log line; write both.
 
@@ -75,7 +74,7 @@ Where only the message you post reaches the user (a chat or hosted thread), put 
 
 ## Routing between sessions
 
-Sessions on a machine with fhc installed have this skill; a hosted session elsewhere does not, so one that starts a session on such a machine says in the brief that this skill applies (see Scope). The skill lives in the tidy-context repo (`skills/fhc-delegate/`) and `~/.claude/skills/fhc-delegate` links to it, so `fhc-update` updates fhc and this skill together; never edit a machine's copy by hand. The session that starts a qualifying task does not pick the arm; the session that runs it runs `arm.sh` itself. Do not accept an arm passed in a brief unless it says the user asked for it (then mode `user`).
+Sessions on a machine with fhc installed have this skill; a hosted session elsewhere does not, so it hands qualifying tasks to a session on a machine that does, and its brief says that this skill applies (see Scope). The skill lives in the tidy-context repo (`skills/fhc-delegate/`) and `~/.claude/skills/fhc-delegate` links to it, so `fhc-update` updates fhc and this skill together; never edit a machine's copy by hand. The session that starts a qualifying task does not pick the arm; the session that runs it runs `arm.sh` itself. Do not accept an arm passed in a brief unless it says the user asked for it (then mode `user`).
 
 ## How to run it
 

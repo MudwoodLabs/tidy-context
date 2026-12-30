@@ -160,7 +160,7 @@ case_ "good line only inside a Bash command -> block"     block-why "$W/orig" "$
 case_ "bold marker, bad reason -> block-why"              block-why "$W/orig" "$(t < <(U go; AB; TR; AT "**Ran on:** stock · opus · why: $BAD"))" false 8
 # every accepted reason, then near misses that use the same words
 for w in "needs a decision from the user" "your call" "needs MCP" "needs a skill" "web lookup" "not checkable by running something" \
-         "user chose" "the user chose stock" "delegation off" "coin flip" "handles secret values" "uses credentials" "a Mythos run" \
+         "user chose" "the user chose stock" "delegation off" "handles secret values" "uses credentials" "a Mythos run" \
          "security panel" "PR and merge" "production deploy" "cut the release" "delegated part done" "the skill's step 4 check" \
          "review of the delegate's diff" "re-ran the worker's tests" "plants after the hand-off" \
          "git push only" "pushed the fix to the branch" "publish to the store" "published the package" "prod check" "a production delete" \
@@ -175,7 +175,7 @@ for w in "needs a decision from the user" "your call" "needs MCP" "needs a skill
          "needs your input" "needs user input" "waiting for your answer" "requires a decision from you"; do
   case_ "accepted: $w" pass "$W/orig" "$(t < <(U go; AB; TR; WHY "$w"))" false 8
 done
-for w in "short" "needs this session's context" "one-line fix" "I chose to do it here" "no fhc-delegate skill loaded" "my decision" \
+for w in "coin flip" "short" "needs this session's context" "one-line fix" "I chose to do it here" "no fhc-delegate skill loaded" "my decision" \
          "not delegated" "fhc-delegate's arm.sh was not run" "prompt too long" "implants data" "quick review" \
          "a product page fix" "read the memory usage graph" "fixed a memory leak" "wrote it from memory" "read two projects" "stage the files" \
          "high-risk path" "needs to read two files" "edited the tool" "fixed the read tool output" "needs no subagents" "parses the user's input" "I named stock" \
@@ -241,7 +241,7 @@ while IFS= read -r w; do
 done <<<"$names"
 # mode, from arm.sh --show: stock never blocks, no valid mode fails open
 FHC_DELEGATE_MODE=stock case_ "mode stock (env) -> pass"  pass "$W/orig" "$WB" false 8
-FHC_DELEGATE_MODE=random case_ "mode random -> block-why" block-why "$W/orig" "$WB" false 8
+FHC_DELEGATE_MODE=random case_ "mode random (invalid) -> pass" pass "$W/orig" "$WB" false 8
 FHC_DELEGATE_MODE=bogus case_ "mode invalid -> pass"      pass "$W/orig" "$WB" false 8
 mkdir -p "$HOME/.config/fhc-delegate"; echo "stock # note" >"$HOME/.config/fhc-delegate/mode"
 case_ "mode stock (file) -> pass"                         pass "$W/orig" "$WB" false 8
