@@ -92,10 +92,20 @@ class ArmLogTest(unittest.TestCase):
         r = self.arm("--show")
         self.assertEqual(r.stdout.strip(), "mode=fhc (from default)")
 
-    def test_random_mode_still_flips(self):
+    def test_random_mode_is_refused(self):
+        def refused(**env):
+            for a in ((), ("--show",)):
+                r = self.arm(*a, **env)
+                self.assertEqual((r.returncode, r.stdout), (2, ""), r.stderr)
+                self.assertIn("fhc or stock", r.stderr)
+
+        refused(FHC_DELEGATE_MODE="random")
         for _ in range(20):
-            r = self.arm(FHC_DELEGATE_MODE="random")
-            self.assertIn(r.stdout.strip(), ("fhc mode=random", "stock mode=random"), r.stderr)
+            self.assertEqual(self.arm().stdout.strip(), "fhc mode=fhc")
+        os.makedirs(os.path.join(self.home, ".config", "fhc-delegate"))
+        with open(os.path.join(self.home, ".config", "fhc-delegate", "mode"), "w") as f:
+            f.write("random\n")
+        refused()
 
     def test_mode_file_first_word(self):
         os.makedirs(os.path.join(self.home, ".config", "fhc-delegate"))

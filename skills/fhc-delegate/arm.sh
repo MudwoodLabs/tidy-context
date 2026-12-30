@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prints the arm for the next delegable task: "fhc" or "stock", and how it was chosen.
 # Mode: $FHC_DELEGATE_MODE, else the first word of ~/.config/fhc-delegate/mode, else "fhc".
-#   fhc  always fhc (the default)    stock  never delegate    random  opt-in, for benchmarks: fair coin per task (/dev/urandom)
+#   fhc  always fhc (the default)    stock  never delegate
 # Anything else exits 2 rather than guessing.  --show prints the mode and its source; --log prints the log path.
 set -u
 mode="${FHC_DELEGATE_MODE:-}"
@@ -17,12 +17,11 @@ if [ "${1:-}" = "--log" ]; then
   mkdir -p "$(dirname "$log")" && echo "$log"; exit $?
 fi
 if [ "${1:-}" = "--show" ]; then
-  case "$mode" in random|fhc|stock) ;; *) echo "mode=$mode INVALID" >&2; exit 2 ;; esac
+  case "$mode" in fhc|stock) ;; *) echo "mode=$mode INVALID (use fhc or stock)" >&2; exit 2 ;; esac
   if [ -n "${FHC_DELEGATE_MODE:-}" ]; then src=env; elif [ -r "$HOME/.config/fhc-delegate/mode" ]; then src=file; else src=default; fi
   echo "mode=$mode (from $src)"; exit 0
 fi
 case "$mode" in
   fhc|stock) echo "$mode mode=$mode" ;;
-  random) if [ $(( $(od -An -N1 -tu1 /dev/urandom | tr -d ' ') % 2 )) -eq 0 ]; then arm=fhc; else arm=stock; fi; echo "$arm mode=random" ;;
-  *) echo "fhc-delegate: unknown mode '$mode' (use random, fhc or stock)" >&2; exit 2 ;;
+  *) echo "fhc-delegate: unknown mode '$mode' (use fhc or stock)" >&2; exit 2 ;;
 esac

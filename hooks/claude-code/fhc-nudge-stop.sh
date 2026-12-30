@@ -60,7 +60,7 @@ browser: \bbrowsers?\b
 web lookup: \bweb ?(look-?ups?|search|fetch)|\bneeds? (the )?web\b
 not checkable by running something: (\bnot |n't |\bun)(checkable|verifiable)\b|\b(can ?not|can't|could not|couldn't) be (checked|verified)\b|\b(can ?not|can't|could not|couldn't|no way to) ([a-z]+ ){0,2}(check|verify|test)\b[^.;]{0,30}\bby running\b|\brunning\b[^.;]{0,30}\b(can ?not|can't|won't|does not|doesn't) (check|verify|prove)\b|\b(can only be (checked|verified)|only (checkable|verifiable)) by (reading|eye|looking)\b
 user chose: (?<!\bI )(?<!\bwe )\bchose\b|\b(user|you) (named|picked|wanted|requested|said|asked for|(asked|told) (me |us )?to (use|run (it |this )?on)) stock\b(?=\s*($|[.,;)]|for (this|it)\b|here\b))|\bstock\b[^.;]{0,20}\b(named|picked|chosen|requested) by (the user|you)\b
-delegation off or coin flip: \bdelegation (is |was |turned )?off\b|\bcoin[- ]?flip\b
+delegation off: \bdelegation (is |was |turned )?off\b
 secrets or credentials: \b(secrets?|credentials?)\b
 Mythos or security panel: \bmythos\b|\bsecurity[- ](review )?panel
 extra review of a high-risk path: \bextra review\b|\b(review(s|ed|ing)?|diff)\b[^.;]{0,40}(?<!\bnothing )(?<!\bnot )(?<!\bno )\bhigh[- ]risk\b|(?<!\bnot )(?<!\bno )\bhigh[- ]risk\b[^.;]{0,40}\b(review(s|ed|ing)?|diff)\b
@@ -106,7 +106,7 @@ reset_turn() { # re-read under the lock (A may have written meanwhile), keep the
 
 why_rule() { # rule 3; prints the block JSON or nothing. Every doubt (mode, launches, jq) ends in no block.
   [ "$whyrule" = 1 ] && [ "$launched" = 0 ] && [ -n "$tj" ] || return 0
-  case "$("$here/../../skills/fhc-delegate/arm.sh" --show 2>/dev/null)" in "mode=fhc "*|"mode=random "*) ;; *) return 0;; esac
+  case "$("$here/../../skills/fhc-delegate/arm.sh" --show 2>/dev/null)" in "mode=fhc "*) ;; *) return 0;; esac
   local whole=false why c rc
   [ "$(wc -c <"$tp" 2>/dev/null)" -le 2000000 ] 2>/dev/null && whole=true
   jq -e --argjson whole "$whole" '.start or $whole' <<<"$tj" >/dev/null 2>&1 || return 0
